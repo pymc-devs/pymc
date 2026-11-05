@@ -43,6 +43,7 @@ from functools import singledispatch
 from pytensor.graph import Apply, Op, Variable
 from pytensor.graph.utils import MetaType
 from pytensor.tensor import TensorVariable, log1mexp
+from pytensor.tensor.basic import Alloc
 from pytensor.tensor.blockwise import Blockwise
 from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.random.op import RandomVariable
@@ -126,6 +127,19 @@ def _logccdf(
     raise NotImplementedError(f"LogCCDF method not implemented for {op}")
 
 
+def _complement_logcdf(logcdf: TensorVariable) -> TensorVariable:
+    """Complement a log-CDF while keeping its parameter check on the result."""
+    from pymc.logprob.utils import CheckParameterValue
+
+    match logcdf.owner_op_and_inputs:
+        case (CheckParameterValue() as check, value, *conditions):
+            return check(log1mexp(value), *conditions)  # type: ignore[return-value]
+        case (Alloc() as alloc, value, *shape):
+            return alloc(_complement_logcdf(value), *shape)
+        case _:
+            return log1mexp(logcdf)
+
+
 def _logccdf_helper(rv, value):
     """Helper that calls `_logccdf` dispatcher with fallback to log1mexp(logcdf).
 
@@ -136,8 +150,7 @@ def _logccdf_helper(rv, value):
     try:
         logccdf = _logccdf(rv.owner.op, value, *rv.owner.inputs)
     except NotImplementedError:
-        logcdf = _logcdf_helper(rv, value)
-        logccdf = log1mexp(logcdf)
+        logccdf = _complement_logcdf(_logcdf_helper(rv, value))
 
     if rv.name:
         logccdf.name = f"{rv.name}_logccdf"
