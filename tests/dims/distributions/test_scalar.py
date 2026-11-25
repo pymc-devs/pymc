@@ -123,16 +123,17 @@ def test_conditionally_constrained_transform_not_supported():
 
 
 def test_normal():
+    # Use an exactly representable scale for the graph comparisons after constant folding.
     coords = {"a": range(3)}
     with Model(coords=coords) as model:
         Normal("x", dims="a")
         Normal("y", mu=2, sigma=3, dims="a")
-        Normal("z", mu=-2, tau=3, dims="a")
+        Normal("z", mu=-2, tau=4, dims="a")
 
     with Model(coords=coords) as reference_model:
         regular_distributions.Normal("x", dims="a")
         regular_distributions.Normal("y", mu=2, sigma=3, dims="a")
-        regular_distributions.Normal("z", mu=-2, tau=3, dims="a")
+        regular_distributions.Normal("z", mu=-2, tau=4, dims="a")
 
     assert_equivalent_random_graph(model, reference_model)
     assert_equivalent_logp_graph(model, reference_model)
@@ -143,12 +144,12 @@ def test_halfnormal():
     with Model(coords=coords) as model:
         HalfNormal("x", dims="a")
         HalfNormal("y", sigma=3, dims="a")
-        HalfNormal("z", tau=3, dims="a")
+        HalfNormal("z", tau=4, dims="a")
 
     with Model(coords=coords) as reference_model:
         regular_distributions.HalfNormal("x", dims="a")
         regular_distributions.HalfNormal("y", sigma=3, dims="a")
-        regular_distributions.HalfNormal("z", tau=3, dims="a")
+        regular_distributions.HalfNormal("z", tau=4, dims="a")
 
     assert_equivalent_random_graph(model, reference_model)
     assert_equivalent_logp_graph(model, reference_model)
@@ -175,12 +176,12 @@ def test_lognormal():
     with Model(coords=coords) as model:
         LogNormal("x", dims="a")
         LogNormal("y", mu=2, sigma=3, dims="a")
-        LogNormal("z", mu=-2, tau=3, dims="a")
+        LogNormal("z", mu=-2, tau=4, dims="a")
 
     with Model(coords=coords) as reference_model:
         regular_distributions.LogNormal("x", dims="a")
         regular_distributions.LogNormal("y", mu=2, sigma=3, dims="a")
-        regular_distributions.LogNormal("z", mu=-2, tau=3, dims="a")
+        regular_distributions.LogNormal("z", mu=-2, tau=4, dims="a")
 
     assert_equivalent_random_graph(model, reference_model)
     assert_equivalent_logp_graph(model, reference_model)
@@ -191,12 +192,12 @@ def test_studentt():
     with Model(coords=coords) as model:
         StudentT("x", nu=1, dims="a")
         StudentT("y", nu=1, mu=2, sigma=3, dims="a")
-        StudentT("z", nu=1, mu=-2, lam=3, dims="a")
+        StudentT("z", nu=1, mu=-2, lam=4, dims="a")
 
     with Model(coords=coords) as reference_model:
         regular_distributions.StudentT("x", nu=1, dims="a")
         regular_distributions.StudentT("y", nu=1, mu=2, sigma=3, dims="a")
-        regular_distributions.StudentT("z", nu=1, mu=-2, lam=3, dims="a")
+        regular_distributions.StudentT("z", nu=1, mu=-2, lam=4, dims="a")
 
     assert_equivalent_random_graph(model, reference_model)
     assert_equivalent_logp_graph(model, reference_model)
@@ -207,12 +208,12 @@ def test_halfstudentt():
     with Model(coords=coords) as model:
         HalfStudentT("x", nu=1, dims="a")
         HalfStudentT("y", nu=1, sigma=3, dims="a")
-        HalfStudentT("z", nu=1, lam=3, dims="a")
+        HalfStudentT("z", nu=1, lam=4, dims="a")
 
     with Model(coords=coords) as reference_model:
         regular_distributions.HalfStudentT("x", nu=1, dims="a")
         regular_distributions.HalfStudentT("y", nu=1, sigma=3, dims="a")
-        regular_distributions.HalfStudentT("z", nu=1, lam=3, dims="a")
+        regular_distributions.HalfStudentT("z", nu=1, lam=4, dims="a")
 
     assert_equivalent_random_graph(model, reference_model)
     assert_equivalent_logp_graph(model, reference_model)
@@ -265,7 +266,7 @@ def test_laplace():
         Laplace("y", mu=1, b=2, dims="a")
 
     with Model(coords=coords) as reference_model:
-        regular_distributions.Laplace("x", mu=0, b=1, dims="a")
+        regular_distributions.Laplace("x", mu=0.0, b=1.0, dims="a")
         regular_distributions.Laplace("y", mu=1, b=2, dims="a")
 
     assert_equivalent_random_graph(model, reference_model)

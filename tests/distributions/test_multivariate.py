@@ -1815,7 +1815,7 @@ class TestZeroSumNormal:
     def test_does_not_upcast_to_float64(self):
         with pytensor.config.change_flags(floatX="float32", warn_float64="raise"):
             with pm.Model() as m:
-                pm.ZeroSumNormal("b", sigma=1, shape=(2,))
+                pm.ZeroSumNormal("b", sigma=1.0, shape=(2,))
             m.logp()
 
     def test_batched_sigma(self):
