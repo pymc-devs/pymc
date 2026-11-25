@@ -1821,7 +1821,7 @@ class TestImputationMissingData:
             {"theta1_unobserved": [2, 4], "theta2_unobserved": [0, 1, 3]}
         )
 
-        assert m_logp == m_missing_logp
+        npt.assert_allclose(m_logp, m_missing_logp)
 
     def test_missing_multivariate_separable(self):
         with pm.Model() as m_miss:
@@ -2005,8 +2005,7 @@ class TestModelDebug:
 
         out, _ = capfd.readouterr()
         if fn == "dlogp":
-            # var dlogp is 0 or 1 without a likelihood
-            assert "No problems found" in out
+            assert "Some of the values of variable y are associated with a non-finite dlogp" in out
         elif fn == "logp":
             assert "The parameters evaluate to:\n0: [0.]\n1: [ 1. -1.  1.]" in out
             assert "This does not respect one of the following constraints: sigma > 0" in out

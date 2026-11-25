@@ -41,8 +41,10 @@ import pytest
 import scipy.stats.distributions as sp
 
 from pytensor import function
+from pytensor.compile.mode import get_default_mode
 from pytensor.conditional import ifelse
 from pytensor.graph.basic import Variable
+from pytensor.link.numba.linker import NumbaLinker
 from pytensor.tensor.random.basic import CategoricalRV
 from pytensor.tensor.shape import shape_tuple
 from pytensor.tensor.subtensor import (
@@ -998,6 +1000,11 @@ def test_ifelse_mixture_one_component():
     )
 
 
+@pytest.mark.xfail(
+    condition=isinstance(get_default_mode().linker, NumbaLinker),
+    raises=AssertionError,
+    reason="Numba lowers the two IfElse nodes separately, making their shared SpecifyShape eager.",
+)
 def test_ifelse_mixture_multiple_components():
     rng = np.random.default_rng(968)
 

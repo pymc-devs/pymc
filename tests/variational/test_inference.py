@@ -330,7 +330,7 @@ def test_sample_replacements(binomial_model_inference):
 
 def test_remove_scan_op():
     with pm.Model():
-        pm.Normal("n", 0, 1)
+        pm.Normal("n", 0.0, 1.0)
         inference = ADVI()
         buff = io.StringIO()
         inference.run_profiling(n=10).summary(buff)
@@ -357,7 +357,7 @@ def test_var_replacement():
 
 def test_clear_cache():
     with pm.Model():
-        pm.Normal("n", 0, 1)
+        pm.Normal("n", 0.0, 1.0)
         inference = ADVI()
         inference.fit(n=10)
         assert any(len(c) != 0 for c in inference.approx._cache.values())
@@ -417,17 +417,17 @@ def hierarchical_model_data():
 @pytest.fixture
 def hierarchical_model(hierarchical_model_data):
     with pm.Model(coords=hierarchical_model_data["data_coords"]) as model:
-        mu = pm.Normal("mu", mu=0, sigma=10)
-        sigma_group_mu = pm.HalfNormal("sigma_group_mu", sigma=5)
+        mu = pm.Normal("mu", mu=0.0, sigma=10.0)
+        sigma_group_mu = pm.HalfNormal("sigma_group_mu", sigma=5.0)
 
         group_mu = pm.Normal(
             "group_mu",
-            mu=0,
+            mu=0.0,
             sigma=sigma_group_mu,
             dims=list(hierarchical_model_data["group_coords"].keys()),
         )
 
-        sigma = pm.HalfNormal("sigma", sigma=3)
+        sigma = pm.HalfNormal("sigma", sigma=3.0)
 
         pm.Normal(
             "data",
@@ -495,7 +495,7 @@ def test_multiple_minibatch_variables():
 
     with pm.Model() as model:
         minibatch_feature, minibatch_y = pm.Minibatch(feature, y, batch_size=1)
-        weights = pm.Normal("weights", 0, 10, shape=10)
+        weights = pm.Normal("weights", 0.0, 10.0, shape=10)
         pm.Normal(
             "y",
             mu=minibatch_feature @ weights,
@@ -509,7 +509,7 @@ def test_multiple_minibatch_variables():
 
 def test_sample_outside_model_context():
     with pm.Model() as model:
-        mu = pm.Normal("mu", 0, 1)
+        mu = pm.Normal("mu", 0.0, 1.0)
 
     approx = pm.fit(10, method="advi", model=model, progressbar=False)
     trace = approx.sample(50)
@@ -522,7 +522,7 @@ class TestUntransformedData:
         rng = np.random.default_rng(42)
         with pm.Model():
             pm.HalfNormal("sigma", sigma=5.0)
-            pm.Normal("mu", 0, 1)
+            pm.Normal("mu", 0.0, 1.0)
             pm.Normal("y", floatX(rng.normal(size=3)), observed=floatX(rng.normal(size=3)))
             fitted = pm.fit(100, method="advi", progressbar=False, random_seed=42)
 
@@ -538,7 +538,7 @@ class TestUntransformedData:
         rng = np.random.default_rng(42)
         with pm.Model():
             pm.HalfNormal("sigma", sigma=5.0)
-            pm.Normal("mu", 0, 1)
+            pm.Normal("mu", 0.0, 1.0)
             pm.Normal("y", floatX(rng.normal(size=3)), observed=floatX(rng.normal(size=3)))
             fitted = pm.fit(100, method="fullrank_advi", progressbar=False, random_seed=42)
 
@@ -551,7 +551,7 @@ class TestUntransformedData:
         """Empirical state has std=None."""
         rng = np.random.default_rng(42)
         with pm.Model():
-            pm.Normal("mu", 0, 1)
+            pm.Normal("mu", 0.0, 1.0)
             pm.Normal("y", floatX(rng.normal(size=10)), observed=floatX(rng.normal(size=10)))
             inference = pm.SVGD(n_particles=50, random_seed=42)
             fitted = inference.fit(100, progressbar=False)
@@ -563,7 +563,7 @@ class TestUntransformedData:
     def test_state_is_single_group_approx_attr(self):
         """state is accessible from SingleGroupApproximation via __getattr__ proxy."""
         with pm.Model():
-            pm.Normal("mu", 0, 1)
+            pm.Normal("mu", 0.0, 1.0)
             inference = pm.ADVI(random_seed=42)
             fitted = inference.fit(10, progressbar=False)
 
@@ -587,7 +587,7 @@ class TestUntransformedData:
 
         with pm.Model():
             pm.HalfNormal("sigma", sigma=5.0)
-            pm.Normal("mu", 0, 1)
+            pm.Normal("mu", 0.0, 1.0)
             pm.Normal("y", floatX(rng.normal(size=3)), observed=floatX(rng.normal(size=3)))
             inference = pm.ADVI(random_seed=42)
             fitted = inference.fit(50, callbacks=[callback], progressbar=False)
@@ -631,7 +631,7 @@ class TestUntransformedData:
         """include_transformed=True adds unconstrained variables to state."""
         with pm.Model():
             pm.HalfNormal("sigma", sigma=5.0)
-            pm.Normal("mu", 0, 1)
+            pm.Normal("mu", 0.0, 1.0)
             fitted = pm.fit(
                 50,
                 method="advi",
