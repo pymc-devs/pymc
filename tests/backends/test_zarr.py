@@ -409,7 +409,7 @@ def test_record(model, model_step, include_transformed, draws_per_chunk, store):
             }[posterior_dim]
         np.testing.assert_array_equal(trace.posterior[posterior_dim][:], model_coord)
 
-    # Assert sample stats have correct shape
+    # Assert sample stats match
     stats_bijection = trace.straces[0].stats_bijection
     for draw_idx, (draw, stat) in enumerate(
         zip(manually_collected_draws, manually_collected_stats)
