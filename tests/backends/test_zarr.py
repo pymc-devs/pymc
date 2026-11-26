@@ -696,3 +696,42 @@ def test_sampling_consistency(
             random_seed=random_seed,
         )
     xr.testing.assert_equal(parallel_idata.posterior, sequential_idata.posterior)
+
+
+@pytest.fixture
+def write_only_store():
+    class emulatedStore(dict):
+        """Emulate Zarr.Store, raise AssertionError on reads (except metadata)."""
+
+        _allow_endswith_list = ".json .zmetadata .zattrs .zgroup".split()
+        _allow_startswith_list = "_sampling_state/".split()
+
+        def __getitem__(self, key):
+            if not (
+                any(key.endswith(s) for s in emulatedStore._allow_endswith_list)
+                or any(key.startswith(s) for s in emulatedStore._allow_startswith_list)
+            ):
+                raise AssertionError(f"Unexpected read of key '{key}'")
+            return super().__getitem__(key)
+
+    return emulatedStore()
+
+
+def test_no_eager_read(model, write_only_store):
+    # Assert that sampled data storred by ZarrTrace is not read unncessarily into main memory,
+    # which allows us to produce larger datasets than fit into RAM.
+    # Use the `emulatedStore` dictionary subclass, which raises on (some) reads.
+    # It is important that `tune` and `draws` are multiples of `chunk_size`,
+    # because Zarr reads a chunk when a write operation does not completely overwrite it.
+    chunk_size = 10
+    trace = ZarrTrace(store=write_only_store, draws_per_chunk=chunk_size)
+    with model as m:
+        pm.sample(
+            tune=3 * chunk_size,
+            draws=2 * chunk_size,
+            chains=1,
+            cores=1,
+            trace=trace,
+            return_inferencedata=False,
+            compute_convergence_checks=False,
+        )
