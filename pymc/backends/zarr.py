@@ -14,7 +14,7 @@
 import warnings
 
 from collections.abc import Callable, Mapping, MutableMapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import numpy as np
 import xarray as xr
@@ -53,8 +53,6 @@ try:
 
     _zarr_available = True
 except ImportError:
-    from typing import TYPE_CHECKING, TypeVar
-
     if not TYPE_CHECKING:
         Store = TypeVar("Store")
         ZstdCodec = TypeVar("ZstdCodec")
@@ -119,8 +117,7 @@ class ZarrChain(_ZarrChainBase, BaseTrace):
             "sample_stats": {},
         }
         self._buffered_draws = 0
-        self.draws_per_chunk = int(draws_per_chunk)
-        assert self.draws_per_chunk > 0
+        self.draws_per_chunk = draws_per_chunk
         self._posterior = zarr.open_group(store, path="posterior", mode="a")
         if self.unconstrained_variables:
             self._unconstrained_posterior = zarr.open_group(
@@ -157,10 +154,20 @@ class ZarrChain(_ZarrChainBase, BaseTrace):
         *,
         in_warmup: bool,
     ) -> bool | None:
-        """Record the step method's returned draw and stats.
+        """Record results of a sampling iteration.
 
         The draws and stats are first stored in an internal buffer. Once the buffer is
         filled, the samples and stats are written (flushed) onto the desired zarr store.
+
+        Parameters
+        ----------
+        draw: dict
+            Values mapped to variable names
+        stats: list of dicts
+            The diagnostic values for each sampler
+        in_warmup: bool
+            Whether this draw belongs to the warmup phase. This is a driver-owned
+            concept and is intended for storage/backends to persist warmup information.
 
         Returns
         -------
@@ -192,7 +199,7 @@ class ZarrChain(_ZarrChainBase, BaseTrace):
         """Write the data stored in the internal buffer to the desired zarr store.
 
         After writing the draws and stats returned by each step of the step method,
-        the number of draws taken so far is stored in ``_sampling_state/draw_idx``, the
+        the number of draws persisted so far is stored in ``_sampling_state/draw_idx``, the
         internal buffer is cleared and the number of steps until the next flush is
         determined.
         """
@@ -267,11 +274,11 @@ class ZarrTrace(_ZarrTraceBase):
     | |--> constant_data
     | |--> observed_data
     | |--> posterior
-    | |--> unconstrained_posterior
+    | |--> unconstrained_posterior          [if ``include_transformed = True``]
     | |--> sample_stats
-    | |--> warmup_posterior
-    | |--> warmup_unconstrained_posterior
-    | |--> warmup_sample_stats
+    | |--> warmup_posterior                 [if ``tune > 0``]
+    | |--> warmup_unconstrained_posterior   [if ``tune > 0`` and ``include_transformed = True``]
+    | |--> warmup_sample_stats              [if ``tune > 0``]
     | |--> _sampling_state
 
     The root group is created when the ``ZarrTrace`` object is initialized. The rest of
@@ -353,13 +360,10 @@ class ZarrTrace(_ZarrTraceBase):
             list(compressors) if compressors is not None else None  # type: ignore[arg-type]
         )
         self.root = zarr.group(store=store, overwrite=True, zarr_format=3)
-
         self.draws_per_chunk = int(draws_per_chunk)
-        assert self.draws_per_chunk >= 1
-
+        if not self.draws_per_chunk >= 1:
+            raise ValueError(f"Parameter draws_per_chunk must be >=1, got {self.draws_per_chunk}")
         self.include_transformed = include_transformed
-
-        self._is_base_setup = False
 
     def groups(self) -> list[str]:
         return [str(group_name) for group_name, _ in self.root.groups()]
@@ -422,9 +426,9 @@ class ZarrTrace(_ZarrTraceBase):
         chains : int
             The number of chains to use to initialize the arrays.
         draws : int
-            The number of posterior draws to use to initialize the arrays.
+            The number of post-warmup draws, which is used to initialize arrays.
         tune : int
-            The number of tuning steps to use to initialize the arrays.
+            The number of tuning (i.e. warmup) draws, which is used to initialize arrays.
         step : pymc.step_methods.compound.BlockedStep | pymc.step_methods.compound.CompoundStep
             The step method that will be used to generate the draws and stats.
         model : pymc.model.core.Model | None
@@ -437,16 +441,17 @@ class ZarrTrace(_ZarrTraceBase):
             from :class:`~.BaseTrace`, which uses it to determine the shape and dtype
             of `vars`.
         """
-        if self._is_base_setup:
-            raise RuntimeError("The ZarrTrace has already been initialized")  # pragma: no cover
         model = modelcontext(model)
         self.model = model
         self.coords, self.vars_to_dims = coords_and_dims_for_inferencedata(model)
+
+        # Get shapes and dtypes of vars. This closely follows BaseTrace.__init__().
         if vars is None:
             vars = model.unobserved_value_vars
 
         unnamed_vars = {var for var in vars if var.name is None}
-        assert not unnamed_vars, f"Can't trace unnamed variables: {unnamed_vars}"
+        if unnamed_vars:
+            raise RuntimeError(f"Can't trace unnamed variables: {unnamed_vars}")
         self.varnames = get_default_varnames(
             [var.name for var in vars], include_transformed=self.include_transformed
         )
@@ -482,6 +487,7 @@ class ZarrTrace(_ZarrTraceBase):
         }
         extra_unc_var_attrs = {var: {"kind": "freeRV"} for var in self.unc_var_dtype_shapes}
 
+        # Create static groups: /constant_data, /observed_data
         self.create_group(
             name="constant_data",
             data_dict=find_constants(self.model),
@@ -556,13 +562,14 @@ class ZarrTrace(_ZarrTraceBase):
 
         self.init_sampling_state_group(tune=tune, chains=chains)
 
+        stats_bijection = StatsBijection(step.stats_dtypes)
         self.straces = [
             ZarrChain(
                 store=self.root.store,
                 model=self.model,
                 vars=self.vars,
                 test_point=test_point,
-                stats_bijection=StatsBijection(step.stats_dtypes),
+                stats_bijection=stats_bijection,
                 draws_per_chunk=self.draws_per_chunk,
                 fn=self.fn,
                 warning_columns=warning_columns,
@@ -673,7 +680,8 @@ class ZarrTrace(_ZarrTraceBase):
                 for i, shape_i in enumerate(shape):
                     dim = f"{name}_dim_{i}"
                     core_dims.append(dim)
-                    assert shape_i is not None, f"{dim} shape is None"
+                    if shape_i is None:
+                        raise ValueError(f"{dim} shape is None")
                     group_coords[dim] = np.arange(shape_i, dtype="int")
             dims = ("chain", "draw", *core_dims)
             array = group.create_array(  # type: ignore[arg-type]
