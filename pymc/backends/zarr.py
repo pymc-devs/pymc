@@ -68,67 +68,48 @@ WARMUP_TAG = "warmup_"
 class ZarrChain(_ZarrChainBase, BaseTrace):
     """Interface object to interact with a single chain in a :class:`~.ZarrTrace`.
 
+    :class:`~.ZarrChain` objects are spawned by :class:`~.ZarrTrace` and should not be
+    initialized by the user directly.
+
     Parameters
     ----------
-    store : zarr.abc.store.Store | collections.abc.MutableMapping
-        The store object where the zarr groups and arrays will be stored and read from.
-        This store must exist before creating a ``ZarrChain`` object. ``ZarrChain`` are
-        only intended to be used as interfaces to the individual chains of
-        :class:`~.ZarrTrace` objects. This means that the :class:`~.ZarrTrace` should
-        be the one that creates the store that is then provided to a ``ZarrChain``.
-    stats_bijection : pymc.step_methods.compound.StatsBijection
-        An object that maps between a list of step method stats and a dictionary of
-        said stats with the accompanying stepper index.
-    model : BaseModel
-        If None, the model is taken from the `with` context.
-    vars : Sequence[TensorVariable] | None
-        Sampling values will be stored for these variables. If None,
-        `model.unobserved_RVs` is used.
-    test_point : dict[str, numpy.ndarray] | None
-        This is not used and is inherited from the signature of :class:`~.BaseTrace`,
-        which uses it to determine the shape and dtype of `vars`.
-    draws_per_chunk : int
-        The number of draws that make up a chunk in the variable's posterior array.
-        The interface only writes the samples to the store once a chunk is completely
-        filled. The default of 100 amortizes the cost of zarr writes; setting it to
-        ``1`` gives the highest crash resilience, at the cost of a large slowdown.
+    parent_trace : pymc.backends.zarr.ZarrTrace
     """
 
-    def __init__(
-        self,
-        store: Store | MutableMapping,
-        stats_bijection: StatsBijection,
-        model: BaseModel | None = None,
-        vars: Sequence[TensorVariable] | None = None,
-        test_point: dict[str, np.ndarray] | None = None,
-        draws_per_chunk: int = 100,
-        fn: Callable | None = None,
-        warning_columns: dict[str, list[str]] | None = None,
-    ):
-        if not _zarr_available:
-            raise RuntimeError("You must install zarr to be able to create ZarrChain instances")
-        super().__init__(name="zarr", model=model, vars=vars, test_point=test_point, fn=fn)
-        self.unconstrained_variables = {
-            var.name for var in self.vars if is_transformed_name(var.name)
-        }
+    def __init__(self, parent_trace: ZarrTrace):
+        # Do not call BaseTrace.__init__() because the vars dtypes, shapes have been sorted by ZarrTrace.
+        # Some attributes that are kept from BaseTrace:
+        self.name = "zarr"
+        self.model = parent_trace.model
+        self.fn = parent_trace.fn
+        self.vars = parent_trace.vars
+        self.varnames = parent_trace.varnames
+        # ZarrChain-specific attributes:
+        self.parent_trace = parent_trace
+        self.store = store = parent_trace.root.store
+        self.draws_per_chunk = parent_trace.draws_per_chunk
+        self.stats_bijection = parent_trace.stats_bijection
+        self.warning_columns = parent_trace.warning_columns
+        self.unc_var_dtype_shapes = self.parent_trace.unc_var_dtype_shapes
         self.draw_idx = 0
+
+        # Buffers definition. Use the same buffers when in warmup and afterwards.
+        self.draws_flushed_post_warmup = 0
+        self.draws_flushed_warmup = 0
+        self.draws_flushed_total = 0
         self._buffers: dict[str, dict[str, list]] = {
             "posterior": {},
             "sample_stats": {},
         }
         self._buffered_draws = 0
-        self.draws_per_chunk = draws_per_chunk
         self._posterior = zarr.open_group(store, path="posterior", mode="a")
-        if self.unconstrained_variables:
+        if self.unc_var_dtype_shapes:
             self._unconstrained_posterior = zarr.open_group(
                 store, path="unconstrained_posterior", mode="a"
             )
             self._buffers["unconstrained_posterior"] = {}
         self._sample_stats = zarr.open_group(store, path="sample_stats", mode="a")
         self._sampling_state = zarr.open_group(store, path="_sampling_state", mode="a")
-        self.stats_bijection = stats_bijection
-        # Flat stat names whose object dtype values are stored as typed columns
-        self.warning_columns: dict[str, list[str]] = warning_columns or {}
 
     def setup(self, draws: int, chain: int, sampler_vars: Sequence[dict] | None):  # type: ignore[override]
         self.chain = chain
@@ -180,9 +161,8 @@ class ZarrChain(_ZarrChainBase, BaseTrace):
         --------
         :meth:`~ZarrChain.flush`
         """
-        unconstrained_variables = self.unconstrained_variables
         for var_name, var_value in zip(self.varnames, self.fn(**draw)):
-            if var_name in unconstrained_variables:
+            if var_name in self.unc_var_dtype_shapes:
                 self.buffer(group="unconstrained_posterior", var_name=var_name, value=var_value)
             else:
                 self.buffer(group="posterior", var_name=var_name, value=var_value)
@@ -453,7 +433,7 @@ class ZarrTrace(_ZarrTraceBase):
         if unnamed_vars:
             raise RuntimeError(f"Can't trace unnamed variables: {unnamed_vars}")
         self.varnames = get_default_varnames(
-            [var.name for var in vars], include_transformed=self.include_transformed
+            [str(var.name) for var in vars], include_transformed=self.include_transformed
         )
         self.vars = [var for var in vars if var.name in self.varnames]
 
@@ -526,11 +506,11 @@ class ZarrTrace(_ZarrTraceBase):
         # derived from the warning objects
         expanded_stats: dict[str, tuple[Any, Any]] = {}
         self.warning_stat_names: tuple[str, ...] = ()
-        warning_columns: dict[str, list[str]] = {}
+        self.warning_columns: dict[str, list[str]] = {}
         for stat_name, (dtype, shape) in stats_dtypes_shapes.items():
             if dtype is SamplerWarning:
                 self.warning_stat_names += (stat_name,)
-                warning_columns[stat_name] = [
+                self.warning_columns[stat_name] = [
                     f"{stat_name}_type",
                     f"{stat_name}_message",
                     f"{stat_name}_level",
@@ -562,20 +542,9 @@ class ZarrTrace(_ZarrTraceBase):
 
         self.init_sampling_state_group(tune=tune, chains=chains)
 
-        stats_bijection = StatsBijection(step.stats_dtypes)
-        self.straces = [
-            ZarrChain(
-                store=self.root.store,
-                model=self.model,
-                vars=self.vars,
-                test_point=test_point,
-                stats_bijection=stats_bijection,
-                draws_per_chunk=self.draws_per_chunk,
-                fn=self.fn,
-                warning_columns=warning_columns,
-            )
-            for _ in range(chains)
-        ]
+        self.draws, self.tune = draws, tune
+        self.stats_bijection = StatsBijection(step.stats_dtypes)
+        self.straces = [ZarrChain(parent_trace=self) for _ in range(chains)]
         for chain, strace in enumerate(self.straces):
             strace.setup(draws=tune + draws, chain=chain, sampler_vars=None)
 
