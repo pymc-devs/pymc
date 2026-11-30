@@ -145,7 +145,7 @@ The milestones are ordered by dependency, and each one leaves `main` releasable.
 | **M0** Contracts | A `pymc.sampling.api` module with the dataclasses and ABCs in this document, and `API_VERSION = 0`. No behaviour change. | — | The types import, and this document matches them. |
 | **M1** Canonical loop | `InlineSampler`; the phase and schedule machinery; a `LegacyStep` adapter so every existing `BlockedStep` runs in the new loop; conformance kit v0 (contract, purity, resumability, invariance). | M0 | All existing step methods sample through `InlineSampler` via `LegacyStep`. A ported random-walk Metropolis passes the kit. |
 | **M2** HMC split *(optional)* | NUTS and HMC ported as stateless steps. `DualAveraging`, `WindowedDiag`, `WindowedFull`, … extracted from `QuadPotential*`. `InitStrategy`, plus translation of the `init=` strings. | M1 | Posterior regression tests match legacy NUTS. Every legacy `init` string maps to an initialization plus NUTS's `mass_matrix_adapter`. |
-| **M3** Output and monitoring | `DrawBatch` and bundle `postprocess`. The `Storage` and `Monitor` base classes and their contracts, finalized here. Two storages: in-memory (`DataTreeStorage`, the default) and zarr (`ZarrStorage`); both persist the sampler state. Monitors: a progress bar matching today's, a `FileMonitor` that is the default in non-interactive sessions, and the adapter that keeps `callback=` working during its deprecation. | M1 | Steps run through `LegacyStep` produce the same `DataTree` on the old and new output paths. Both storages pass the kit's storage checks, including the checkpoint round trip. Without a terminal (a batch job), the default monitor writes progress to a file. |
+| **M3** Output and monitoring | `RawDraws`, `DrawBatch` and bundle `postprocess`. The `Storage` and `Monitor` base classes and their contracts, finalized here. Two storages: in-memory (`DataTreeStorage`, the default) and zarr (`ZarrStorage`); both persist the sampler state. Monitors: a progress bar matching today's, a `FileMonitor` that is the default in non-interactive sessions, and the adapter that keeps `callback=` working during its deprecation. | M1 | Steps run through `LegacyStep` produce the same `DataTree` on the old and new output paths. Both storages pass the kit's storage checks, including the checkpoint round trip. Without a terminal (a batch job), the default monitor writes progress to a file. |
 | **M4** Process sampler and non-blocking API | `ProcessSampler` with free-running workers; `RunHandle` with pause, resume, stop, cancel and checkpoint; resume from storage, including after a crash; `start_sampling` and `sample_async`. `pymc.sample` is routed through the new stack: still blocking, still returning a `DataTree`, with the superseded arguments translated under a deprecation warning. | M3; M2 if included | The test suite passes on the new stack. With legacy steps and the same seed, the new stack reproduces today's draws. A run resumed after `stop()`, or after its process was killed, is bitwise identical to an uninterrupted one (same machine and backend). |
 | **M5** Plugins and external samplers | The entry-point registry with its security rules; adapters for nutpie, numpyro and blackjax, each providing its library's `Step`s and `Sampler`; `nuts_sampler=` deprecated in favour of `sampler=`; sampler conformance checks. | M3, M4 | The deprecated `nuts_sampler="nutpie"` and `sampler="nutpie"` produce the same run. The three adapters pass the kit. |
 | **M6** Population tier | `Comm` (inline and process), consistent cuts, SMC, ChEES, and DEMetropolis moved off `PopulationStepper`. | M4 | SMC and DEMetropolis results match legacy. Runs with 1, 2 and 3 shards agree. |
@@ -276,8 +276,8 @@ Sampler.start(spec, storage, monitor) ──► RunHandle  (progress, pause, sto
    runs the canonical loop for each chain, or each group of coupled chains:
      state, stats, signals = step.transition(state, bundle)
      adapters turn signals into new params
-     DrawBatch ──► bundle.postprocess ──► Storage.write
-     events    ──► Monitor
+     RawDraws ──► bundle.postprocess ──► DrawBatch ──► ChainWriter.write, one batch at a time
+     events   ──► Monitor
 ```
 
 | Component | Role | Written by |
@@ -291,7 +291,7 @@ Sampler.start(spec, storage, monitor) ──► RunHandle  (progress, pause, sto
 | `StopCondition` | When a phase ends: iterations, ESS, wall-clock time | PyMC, users |
 | `Sampler` | Runs the loop: inline, in processes, or inside an external library | PyMC; extension authors |
 | `RunHandle` | The user's view of a running sampler | sampler |
-| `DrawBatch` | The common output format every sampler emits | sampler |
+| `RawDraws`, `DrawBatch` | A batch of one chain's consecutive draws: as the sampler emits it, and after postprocessing, as storage writes it | sampler; bundle |
 | `Storage`, `Monitor` | Where draws and checkpoints go; how progress is reported | PyMC, users |
 
 ## `pymc.sample`
@@ -301,7 +301,7 @@ Sampler.start(spec, storage, monitor) ──► RunHandle  (progress, pause, sto
 **What stays the same**
 
 - **`pymc.sample` is blocking and synchronous.** It returns when sampling has finished, with no event loop or handle involved, and Ctrl+C stops the run as it does today.
-- **It returns the same kind of result as today:** a `DataTree`, produced by the default storage. Whether it should instead return the run's `Storage` object, which converts to a `DataTree`, is decided when storage is prototyped in M3 (see [Open questions](#open-questions)). Either way, every storage subclasses one `Storage` base class and meets one contract, so code that consumes the result doesn't depend on which storage produced it.
+- **It returns the same kind of result as today:** a `DataTree`, the storage's `result()`. A storage passed as `storage=` is filled in place, so a user who wants the storage object keeps a reference to it (see [Storage](#storage)). Every storage subclasses one `Storage` base class and meets one contract, so code that consumes the result doesn't depend on which storage produced it.
 
 **What changes**
 
@@ -370,7 +370,7 @@ def start_sampling(draws=1000, *, model=None, step=None, sampler=None, init="aut
                                   schedule=schedule, storage=storage, monitor=monitor, **arguments)
 
     # 1. Resume: storage that already holds a run supplies everything except the model
-    if c.storage is not None and (checkpoint := c.storage.load_checkpoint()) is not None:
+    if c.storage is not None and (checkpoint := c.storage.resume()) is not None:   # locks; drops later draws
         reject_conflicts(checkpoint, c)
         spec = checkpoint.to_run_spec(model)        # rebuilds the bundle; checks its fingerprint
         sampler = resolve_sampler(c.sampler or checkpoint.sampler_name)
@@ -379,8 +379,10 @@ def start_sampling(draws=1000, *, model=None, step=None, sampler=None, init="aut
     # 2. Components
     sampler = resolve_sampler(c.sampler)                # str → plugin registry (see "Plugins")
     step = c.step
+    if step is None and sampler is not None:
+        step = sampler.default_step(model)          # None unless the sampler only runs its own steps
     if step is None:
-        step = sampler.default_step(model) if sampler else assign_steps(model)     # competence
+        step = assign_steps(model)                  # competence, as today
     sampler = sampler or step.default_sampler()
     sampler.check_supports(step, c.settings)      # raises for a step or a shared setting it can't use
 
@@ -393,7 +395,7 @@ def start_sampling(draws=1000, *, model=None, step=None, sampler=None, init="aut
         reject_adaptation_settings(step)       # e.g. NUTS(target_accept=0.9), in any block
         schedule = c.schedule
     check_schedule(schedule, step, init, sampler.capabilities)  # targets, signals, blocks, validity, hints
-    schedule = resolve_blocks(schedule, step)   # each entry → (its block's position, or None; adapter)
+    schedule = resolve_blocks(schedule, step)   # → ResolvedSchedule, with each block's position
 
     # 4. Compile once, in this process: the step's bundle and one per initialization stage,
     #    all from the same transformed model, through one cache
@@ -596,6 +598,7 @@ class Step(ABC, Generic[StateT, BundleT, ParamsT, SignalsT]):
 
     # Sampling: pure functions of (state, bundle)
     def init(self, state: StateT, bundle: BundleT) -> StateT: ...
+    def structure(self, state: StateT) -> Hashable | None: return None   # for models that change
     def transition(self, state: StateT, bundle: BundleT) -> tuple[StateT, Stats, SignalsT]: ...
     def is_finished(self, state: StateT) -> bool: return False
     def finalize(self, state: StateT, bundle: BundleT) -> Records: return {}
@@ -850,7 +853,8 @@ class CompiledBundle(ABC):
               transform: Callable[[Model], Model] | None = None,
               compile_kwargs: dict | None = None) -> Self: ...
 
-    def postprocess(self, batch: DrawBatch) -> DrawBatch: ...   # unravel, untransform, deterministics
+    def postprocess(self, raw: RawDraws) -> DrawBatch: ...    # unravel, untransform, deterministics
+    def output_layout(self) -> OutputLayout: ...              # what postprocess produces: names, shapes, dims
     def clone(self) -> Self: ...          # independent function storage; default: Function.copy() on every field
 ```
 
@@ -898,7 +902,7 @@ class ModelSpace:
 What this enables:
 
 - `check_space(step.requirements, bundle.space)` runs at setup. For example, `model_transform=remove_value_transforms` combined with NUTS fails immediately with "`sigma` has bounded support and no transform; NUTS requires an unconstrained space", instead of producing divergences halfway through the run.
-- `postprocess` and `DrawBatch.space` use it to map draws back to the original scale, so the output looks the same whichever step or sampler produced it.
+- `postprocess` and `RawDraws.space` use it to map draws back to the original scale, so the output looks the same whichever step or sampler produced it.
 - A compound step checks that all its blocks were built from the same transformed model.
 
 ### Built once, in the calling process
@@ -933,7 +937,8 @@ The contracts promise the following, so that such an extension keeps working:
 
 - **Samplers treat a bundle as opaque**, apart from `space`, `fingerprint`, `postprocess`, `clone` and pickling. They never assume that `functions` is fixed, or that it was compiled before the run started.
 - **The fingerprint identifies the bundle's starting model**, and is compared only on resume.
-- **Shapes may vary.** A state's `position` has no fixed length in the contract; `ModelSpace` describes the starting point; `Stat` shapes can have `None` dimensions. `postprocess` receives the whole `DrawBatch`, so a bundle can read the current structure from the batch's stats.
+- **Shapes may vary.** A state's `position` has no fixed length in the contract; `ModelSpace` describes the starting point; `Stat` shapes can have `None` dimensions.
+- **The step reports the current structure** with `structure(state)`: a hashable key, such as the number of components, or `None` for a model whose structure never changes. A batch of draws never spans two structures and carries its key, so `postprocess` picks the compiled functions for that structure, and storage sees when shapes change (see [The common output format](#the-common-output-format)).
 - **A storage that can't store varying shapes raises** (`StorageCapabilities.variable_shapes`), instead of truncating or padding.
 
 ### Threads: not supported in v1
@@ -1431,78 +1436,292 @@ class StopCondition(Protocol):
     def done(self, progress: PhaseProgress, run: RunView | None) -> bool: ...
     def __or__(self, other: "StopCondition") -> "StopCondition": ...
     def __and__(self, other: "StopCondition") -> "StopCondition": ...
+
+
+@dataclass(frozen=True)
+class PhaseProgress:                     # one chain's position in the schedule
+    phase_idx: int
+    iteration: int = 0                   # iterations done in this phase
+    elapsed: float = 0.0                 # seconds spent in this phase, across resumes
+    def advance(self) -> Self: ...       # one more iteration; elapsed from a monotonic clock
 ```
 
 - **Built-in conditions:** `Iterations(n)`, `EssAtLeast(400, var_names=...)`, `WallTime(minutes=30)`.
-- **Chain-scoped conditions**, such as iterations or wall time per chain, are checked by the loop after every step.
-- **Run-scoped conditions**, such as ESS needs data from all chains. The sampler evaluates them on the draws that have been stored. When one fires, the sampler stops all chains at a consistent point.
+- **Chain-scoped conditions**, such as iterations or wall time per chain, only need the chain's `PhaseProgress`. The loop checks them after every iteration.
+- **Run-scoped conditions**, such as ESS, need draws from all chains. The sampler evaluates them at control points, with a `RunView`: a read-only view of the draws stored so far. When one holds, the sampler ends the phase in every chain, at a consistent point for coupled chains (see [Driving the loop](#driving-the-loop)).
+- **A combination is run-scoped if any part is.** Inside the loop, `run` is `None` and a run-scoped condition counts as not done. So `Iterations(2000) | EssAtLeast(400)` ends a chain's phase at 2,000 iterations in the loop, or earlier when the sampler sees enough ESS.
+
+## Output: `DrawBatch`, storage and monitor
+
+### The common output format
+
+Draws leave a sampler in short batches, and each batch is written to storage as soon as it is complete. A batch is never the whole posterior, except when a sampler can only hand over its draws at the end. There are two batch types, one for each side of postprocessing:
+
+```python
+@dataclass(frozen=True)
+class RawDraws:                         # what a sampler emits: consecutive draws of one chain
+    chain: int
+    draw_start: int                     # index of the first draw in the chain
+    phase: str                          # a batch never spans two phases
+    warmup: bool
+    structure: Hashable | None          # None: the model's structure never changes
+    space: Literal["unconstrained_raveled", "unconstrained", "constrained"]
+    values: Mapping[str, np.ndarray]    # (draw, *shape): the sampled variables only, in `space`
+    stats: Mapping[str, np.ndarray]     # (draw, *shape); ArviZ sample_stats names where they exist
+
+
+@dataclass(frozen=True)
+class DrawBatch:                        # what storage writes: the same draws after postprocessing
+    chain: int
+    draw_start: int
+    phase: str
+    warmup: bool
+    structure: Hashable | None
+    values: Mapping[str, np.ndarray]    # (draw, *shape): constrained variables and deterministics
+    stats: Mapping[str, np.ndarray]     # (draw, *shape)
+```
+
+The pipeline:
+
+```
+external output ──translator──► RawDraws ──┐
+internal samplers ────────────► RawDraws ──┴──bundle.postprocess──► DrawBatch ──► ChainWriter.write
+```
+
+- **Samplers emit the sampled variables only.** For PyMC's steps, that's the position in the step's space. Postprocessing unravels and untransforms them, and computes the deterministics.
+- **PyMC owns postprocessing**, so coords, dims and deterministics come out the same whichever sampler produced the draws. It runs in the worker or in the calling process, as the sampler chooses (see [Storage](#storage)).
+- **External libraries return whatever they like**, such as Arrow tables or dicts of JAX arrays. The plugin's translator converts that to `RawDraws`.
+
+**What a batch holds.**
+
+- **Consecutive draws of one chain.** Chains never wait for each other, and a fast chain's batches reach storage before a slow chain's. A source that runs chains in lockstep, such as a JAX loop vectorized over chains, splits its output by chain. The arrays are views, so nothing is copied.
+- **One phase and one structure.** `phase`, `warmup` and `structure` hold for every draw in the batch, so each array is dense, and shapes can change from one batch to the next.
+
+**When a batch is closed.** A sampler closes a chain's current batch:
+
+- when it holds `storage.draws_per_batch` draws;
+- when the phase or the structure changes;
+- before a checkpoint, a stop, and the step's final records.
+
+The batch is then postprocessed and written straight away. So durable storage holds every draw up to the chain's last closed batch, and a crash loses at most the batch that was still open. Resuming goes back to the last checkpoint (see [Serialization, checkpoints and resume](#serialization-checkpoints-and-resume)). `ZarrTrace` already works this way: each chain buffers its draws and writes them every `draws_per_chunk` draws (`pymc/backends/zarr.py:153-228`).
+
+A sampler that can only hand over its draws at the end (`streaming_output=False`) emits all its batches when it finishes. If the process dies during such a run, that sampler's draws are lost, whatever the storage.
+
+**Models whose structure changes.** `structure` is the key the step reports for its current state, such as the number of mixture components (see [Models that change during a run](#models-that-change-during-a-run)). `postprocess` uses it to pick the compiled functions for that structure. Storage sees from it when variable names or shapes change, and a storage with `variable_shapes=False` raises at the first batch whose shapes it can't store.
+
+### Storage
+
+Every storage subclasses one base class, so PyMC's storages and third-party ones meet the same contract, and the conformance kit checks it. The details are finalized in M3.
+
+A storage has two parts:
+
+- **The `Storage` object stays in the calling process** and runs the run's lifecycle: it starts or resumes the run, finishes it, and gives the result.
+- **Each chain writes through its own `ChainWriter`**, which runs wherever the storage allows: in the chain's worker process, or in the calling process.
+
+```python
+class Storage(ABC):
+    draws_per_batch: int                     # a full batch, for each chain
+    checkpoint_every: int | None             # draws between checkpoints; None: only on stop or request
+
+    @property
+    @abstractmethod
+    def capabilities(self) -> StorageCapabilities: ...   # per instance: zarr on disk and in memory differ
+
+    # In the calling process, during setup
+    @abstractmethod
+    def begin(self, spec: RunSpec) -> None: ...          # a new run
+    @abstractmethod
+    def resume(self) -> Checkpoint | None: ...           # the run it already holds; None if it holds none
+
+    @abstractmethod
+    def chain_writer(self, chain: int) -> ChainWriter: ...
+
+    # In the calling process, at the end, and for reading
+    @abstractmethod
+    def finalize(self, report: RunReport) -> None: ...
+    @abstractmethod
+    def to_datatree(self) -> DataTree: ...               # during a run: every batch written so far
+    def result(self) -> DataTree:                        # what pymc.sample returns
+        return self.to_datatree()
+
+
+class ChainWriter(ABC):                      # one per chain; picklable when capabilities.worker_writes
+    @abstractmethod
+    def write(self, batch: DrawBatch) -> None: ...
+    @abstractmethod
+    def save_checkpoint(self, point: ControlPoint) -> None: ...  # a snapshot; its draws are already written
+    def close(self) -> None: ...                                 # flush, when the chain ends
+
+
+@dataclass(frozen=True)
+class StorageCapabilities:
+    durable: bool              # outlives the process: needed to resume after a crash
+    variable_shapes: bool      # can store draws whose shapes change during a run
+    worker_writes: bool        # worker processes write to it directly; no draws go to the calling process
+```
+
+**Who calls what, where and when.**
+
+| Call | Called by | Where | When |
+|---|---|---|---|
+| `begin(spec)` | setup | calling process | once for a new run, before `sampler.start` |
+| `resume()` | setup | calling process | once, before `begin`; a storage that already holds a run resumes it instead |
+| `chain_writer(chain)` | the sampler | calling process | once per chain, in `start` |
+| `ChainWriter.write`, `ChainWriter.save_checkpoint` | the chain's `ChainOutput` | the chain's worker with `worker_writes`; otherwise the calling process | for each closed batch, and at each checkpoint |
+| `finalize(report)` | the sampler | calling process | once, after every chain has ended, before `monitor.on_finish` |
+| `to_datatree`, `result` | the user, `RunHandle.result` | calling process | at any time |
+
+**`begin` prepares a new run.**
+
+- It records what a resume needs to rebuild the `RunSpec`: the step, the schedule, the initialization result, the sampler's name and the bundle's fingerprint. `ZarrTrace`'s `_sampling_state` group holds part of this today.
+- It creates the groups and arrays for the draws and the stats. The bundle describes what postprocessing produces, with the names, shapes, dtypes, dims and coords of the variables (`spec.bundle.output_layout()`), and the step declares its stats (`spec.step.stats`).
+- It marks the run as running (see the status and lock below).
+
+**`resume` reopens a run the storage already holds.** It loads what `begin` recorded and each chain's latest checkpoint, drops the draws stored after them, and marks the run as running again. It returns `None` for a storage that holds no run, and setup then calls `begin`.
+
+**Checkpoints are saved per chain**, by the writer that writes the chain's draws.
+
+- A chain's draws and its checkpoints go through one path, in order, so a checkpoint never refers to draws that aren't stored yet. If the draws went through the controller while the worker wrote the checkpoints, a checkpoint could get ahead of them.
+- Independent chains checkpoint without any coordination.
+- A `Checkpoint` is what `begin` recorded plus each chain's latest `ControlPoint`. For coupled chains, `resume` uses the latest iteration that every shard of the group saved.
+
+**How a storage reaches the workers.** The `Storage` object never leaves the calling process.
+
+- **With `worker_writes`, the sampler pickles each chain's writer to the chain's worker**, as `_mp_sample` does today with `ZarrChain` (`pymc/sampling/mcmc.py:1644-1657`). A writer holds only what it needs to reopen the store, such as a path or the names of shared-memory segments, just as a bundle rebuilds its functions when it is unpickled.
+- **Without it, the writer stays in the calling process.** The worker sends each closed batch to the controller, which calls the writer.
+- **Either way, only progress and warnings go to the calling process for every draw.** Today, every draw's point and stats go through the shared buffer and the `write_next` / `writing_done` handshake, even when zarr records in the worker (`pymc/sampling/parallel.py:268-273`).
+- **Without `worker_writes`, the sampler still chooses where postprocessing runs.** In the worker, the deterministics are computed in parallel, but more data is sent. In the calling process, less is sent, but the work is serial, as with today's `NDArray` (`pymc/backends/ndarray.py:108`). PyMC's samplers postprocess in the worker.
+
+**Status and lock.**
+
+- **No lock between chains.** A chain's writer only touches that chain's data. Zarr chunks shaped `(1, draws_per_chunk, *shape)` already keep two chains from writing the same chunk.
+- **Shared metadata is written only by the calling process:** the run's status, and the arrays' sizes.
+- **A run status.** `begin` and `resume` write `"running"`, and `finalize` writes the final one.
+- **Durable storage is locked for the whole run.** `begin` or `resume` takes the lock in the calling process: a lock file next to the store, through the `filelock` package. The operating system releases it if the process dies. So when a run starts on a durable storage:
+  - if the lock is held, another run is using the storage, and setup raises;
+  - if the status is `"running"` and the lock is free, the previous run died, and the new run resumes from its last checkpoints;
+  - if the status is `"finished"`, setup raises. Extending a finished run is an open question.
+
+  Object stores such as S3 have no file locks. There only the status is checked, so two runs on one store aren't detected.
+- **Reads during a run are the only thing to lock inside a process.** `to_datatree` can be called from the user's thread while the controller writes, and it returns complete batches only.
+
+**`finalize` and the run report.** `finalize` is called once, after every chain has ended. It flushes, stores the report, writes the final status and releases the lock. Writing after it raises.
+
+```python
+@dataclass(frozen=True)
+class RunReport:
+    status: Literal["finished", "stopped", "cancelled", "failed"]
+    draws: Mapping[int, Mapping[str, int]]   # chain → phase name → draws taken; replaces tuning_steps
+    sampling_time: float                     # seconds, as today
+    warnings: tuple[SamplingWarning, ...]    # as the monitor received them
+    convergence: ConvergenceReport | None    # today's run_convergence_checks; None if skipped
+    versions: Mapping[str, str]              # pymc, pytensor, and the plugin's library
+```
+
+The sampler builds the report. The convergence checks need the draws, so they read them from storage after the last chain has ended and before `finalize`. The monitor receives the same report in `on_finish`.
+
+**PyMC's storages.**
+
+| Storage | Replaces | Durable | Workers write to it | Checkpoints |
+|---|---|---|---|---|
+| `DataTreeStorage` (default) | today's in-memory `NDArray` backend and `idata_kwargs` | no | no | the latest per chain, in a group of the returned `DataTree`; `DataTreeStorage.from_datatree(idata)` resumes from them |
+| `ZarrStorage(path)` | `trace=ZarrTrace(...)` | yes | yes | written every `checkpoint_every` draws, and whenever the run stops or `RunHandle.checkpoint()` is called |
+
+- **A `ZarrStorage` on an in-memory zarr store is neither durable nor written to by workers**, as today (`pymc/sampling/mcmc.py:1648`). That is why capabilities belong to the instance.
+- **The batch size and the checkpoint interval are storage settings**, because their cost depends on where the data is written. The sampler reads both.
+  - For `ZarrStorage`, `draws_per_batch` is the length of a chunk along the draw axis, as `ZarrTrace`'s `draws_per_chunk` is today. Its chunks are `(1, draws_per_chunk, *shape)` (`pymc/backends/zarr.py:305`), so each batch fills exactly one chunk.
+  - The sampler checkpoints at the next control point once the interval has passed.
+- **What a storage can't store raises.** For example, draws whose shapes change during a run go to a storage with `variable_shapes=False`: the write fails with a clear error instead of truncating or padding the data.
+
+**What `pymc.sample` returns.** It returns a `DataTree`: the storage's `result()`. A storage passed as `storage=` is filled in place, so a user who wants the storage object itself keeps a reference to it:
+
+```python
+storage = ZarrStorage("run.zarr")
+idata = pm.sample(storage=storage)       # idata is storage.result(); storage now holds the run
+```
+
+### Monitors
+
+```python
+class Monitor(ABC):                  # every method is optional; the defaults do nothing
+    def on_start(self, spec: RunSpec, capabilities: SamplerCapabilities) -> None: ...
+    def on_progress(self, event: ProgressEvent) -> None: ...          # chain, iteration, phase, monitored stats
+    def on_phase_end(self, chain: int, phase: Phase) -> None: ...
+    def on_warning(self, warning: SamplingWarning) -> None: ...
+    def on_finish(self, status: str, report: RunReport) -> None: ...  # includes convergence checks
+```
+
+| Monitor | Purpose |
+|---|---|
+| `ProgressBarMonitor` | today's progress bar; the default in interactive sessions |
+| `FileMonitor(path)` | appends progress, phase ends, warnings and the final report to a log file; the default in non-interactive sessions |
+| `CallbackMonitor(fn)` | keeps `callback=` working during its deprecation |
+| `SilentMonitor` | what `progressbar=False` selects |
+
+Passing several monitors, `monitor=[ProgressBarMonitor(), FileMonitor("run.log")]`, sends every event to each of them.
+
+**Non-interactive sessions.** A batch job (SLURM, `nohup`, CI) has no terminal to draw a progress bar on, so today its progress is effectively lost. The default monitor is chosen at setup:
+
+- a `ProgressBarMonitor` when stdout is a terminal, or when the code runs in a Jupyter or IPython kernel;
+- a `FileMonitor` otherwise. Its file goes next to durable storage if there is one (`run.zarr` → `run.zarr.log`), or into the working directory, named after the run. The path is logged through the `pymc` logger when the run starts.
+
+**How `FileMonitor` writes.**
+
+- **Writes are serialized by a lock.** Events can arrive from the sampler's controller thread, from the caller's thread through the `RunHandle`, and from several runs sharing one log file. The monitor holds a `threading.Lock` around each write, plus an advisory file lock when several processes append to the same file (`fcntl.flock`, or the `filelock` package for portability).
+- **Each event is one complete line**, written in a single call and flushed immediately. Lines from different writers never interleave, and the file is up to date if the job is killed.
+- **Progress lines are rate-limited** to at most one every `interval` seconds per chain. Phase ends, warnings and the final report are always written.
+
+External samplers will be the stress test for both contracts. They report at a coarser granularity, they can't honour every control, and they bring their own output formats.
 
 ## Samplers
 
-### The canonical loop
+### What a sampler does
 
-This defines the reference semantics. PyMC's samplers implement this loop. An external sampler that runs its own loop must produce the same observable behaviour: the same events, in the same order, and output in the same format.
+Setup ends with a `RunSpec`: the step and its bundle, one starting state per chain, the resolved schedule and the initialization result. Running it is split into two jobs:
 
-```python
-def run_chain(step, bundle, state, schedule, comm, sink, hint, checkpoint=None):
-    # Setup turned each phase entry into (b, adapter): b is the position of the adapter's block
-    # in a compound step, or None for a single step. A hyperparameter is a (b, field name) pair.
-    state = step.init(state, bundle)
-    tuned = set()                                           # hyperparameters an earlier phase tuned
-    for phase_idx, phase in enumerate(schedule):
-        first = {(b, a.param.name) for b, a in phase.adapters} - tuned   # first tuned here: get the hint
-        tuned |= first
-        if checkpoint and phase_idx < checkpoint.phase_idx:
-            continue                                        # resume: skip finished phases
-        adapters = [(b, a, a.init(a.param.get(at(state, b).params),
-                                  hint if (b, a.param.name) in first else None))
-                    for b, a in phase.adapters]
-        progress = PhaseProgress.start(phase, checkpoint)
-        while not (phase.until.done(progress, sink.run_view) or step.is_finished(state)):
-            state, stats, signals = step.transition(state, bundle)
-            adapters = [(b, a, a.update(s, a.read(at(signals, b)), comm)) for b, a, s in adapters]
-            state = with_params(state, {(b, a.param.name): a.propose(s) for b, a, s in adapters})
-            progress = progress.advance()
-            sink.record(phase, state, stats)      # → DrawBatch chunks → storage; progress → monitor
-            yield state, adapters, progress       # control point: pause, stop, checkpoint
-        state = with_params(state, {(b, a.param.name): a.final(s) for b, a, s in adapters})
-        sink.phase_end(phase, state)
-    sink.final(step.finalize(state, bundle))
+- **What a chain does is fixed by PyMC.** The chain fills the step's caches. Then, for each phase, it starts the phase's adapters, steps and tunes until the phase's stop condition holds, and fixes the tuned values. At the end it hands over the step's final records. This is the canonical loop, `run_chain`.
+- **Where and when chains run is the sampler's job:** in the calling thread, in worker processes, or inside an external library. The sampler also carries each chain's draws to storage and its events to the monitor, and implements the controls: pause, stop, cancel and checkpoint.
 
+So the step decides how a chain moves, the schedule how it is tuned, and the sampler where and when it runs.
 
-def at(x, b):                       # block b's entry of a compound's state or signals
-    return x if b is None else x[b]
+`run_chain` has two roles:
 
-def with_params(state, values):     # values: {(b, field name): value}
-    ...                             # replaces those hyperparameters, block by block
-```
-
-The `yield` is the only place where a run can be paused, stopped or checkpointed. Everything between two control points is one synchronous unit of work.
+- **It is the code shared by every sampler that runs PyMC steps:** PyMC's `InlineSampler` and `ProcessSampler`, and a third-party sampler that only changes where chains run, for example on Dask.
+- **It is the reference for a sampler that runs its own loop**, such as nutpie's. That sampler never calls `run_chain`, but it produces the same events in the same order (see [What every run produces](#what-every-run-produces)), and its draws as `RawDraws`.
 
 ### The sampler contract
 
 ```python
 class Sampler(ABC):
-    name: ClassVar[str]
+    name: ClassVar[str]                          # its name in the plugin registry and in checkpoints
     capabilities: ClassVar[SamplerCapabilities]
 
-    def __init__(self, **config): ...                      # the loop's settings only; typed, immutable
-    def default_step(self, model: Model) -> Step: ...
-    def default_chains(self) -> int: ...
+    def __init__(self, **config): ...            # the loop's settings only; typed, immutable
+
     # Raises with a clear reason for a step it can't run, or for a shared setting it can't
     # honour (chains, cores, backend, compile options). Nothing is silently ignored.
+    @abstractmethod
     def check_supports(self, step: Step, settings: SharedSettings) -> None: ...
+
+    @abstractmethod
     def start(self, spec: RunSpec, storage: Storage, monitor: Monitor) -> RunHandle: ...
+
+    # Optional hooks
+    def default_step(self, model: Model) -> Step | None:
+        return None                              # setup then assigns steps by competence, as today
+
+    def default_chains(self) -> int:
+        return max(2, min(4, os.cpu_count() or 1))   # as today: max(2, cores), cores = min(4, CPUs)
 
 
 @dataclass(frozen=True)
-class RunSpec:                                 # picklable: everything a run needs
+class RunSpec:                                   # picklable: everything a run needs
     step: Step
     bundle: CompiledBundle
-    states: Mapping[int, StepState]
-    schedule: Schedule
-    hint: InitResult                           # positions and approximation from initialization
-    checkpoint: Checkpoint | None = None       # set when resuming
+    states: Mapping[int, StepState]              # chain → its starting state
+    schedule: ResolvedSchedule                   # see "The canonical loop"
+    hint: InitResult                             # positions and approximation from initialization
+    checkpoint: Checkpoint | None = None         # set when resuming
 
 
 @dataclass(frozen=True)
@@ -1515,25 +1734,224 @@ class SamplerCapabilities:
     runs_pymc_steps: bool         # can run arbitrary pymc Step objects
 ```
 
-The capabilities are the flags that tell the monitor, the storage and the user what this sampler allows.
+- **`check_supports` and `start` are required.** `default_step` and `default_chains` are optional hooks.
+- **`default_step` is for a sampler that only runs its own steps.** `NutpieSampler.default_step` returns `NutpieNUTS()`, which is what lets `pm.sample(sampler="nutpie")` work without naming a step. A sampler that runs PyMC's steps leaves it as it is.
+- **`start` returns at once**, with a `RunHandle` (see [The run handle](#the-run-handle)). A blocking `pymc.sample` waits on it.
+- **The capabilities tell setup, the monitor, the storage and the user what the sampler allows.** For example, setup rejects a custom schedule when `custom_schedule` is false (see [Validation](#validation)), and chooses the default monitor from them.
+
+### What every run produces
+
+Every sampler, internal or external, produces the same events. The conformance kit's `check_sampler` checks a sampler against this list (see [Conformance kit](#conformance-kit)).
+
+For the run:
+
+1. **Start.** Setup calls `storage.begin(spec)` before `start`. The sampler calls `monitor.on_start(spec, capabilities)` before any draw.
+2. **Each chain's events**, listed below.
+3. **Finish**, once every chain has finished or stopped: `storage.finalize(report)`, then `monitor.on_finish(status, report)`. Nothing reaches storage or the monitor after it.
+
+For each chain, in this order:
+
+1. **One draw per iteration**, labeled with its phase and whether it is warmup. Draws reach storage in iteration order, in batches (`ChainWriter.write`; see [The common output format](#the-common-output-format)). A phase with `record=False` stores none.
+2. **Progress and warnings:** a progress event per iteration or per chunk (`monitor.on_progress`), and a warning for each stat declared with `warning=True` that fires (`monitor.on_warning`).
+3. **A phase end**, after the phase's last draw and before the next phase's first (`monitor.on_phase_end`).
+4. **The step's final records**, after the last phase end: the output of `step.finalize`, such as SMC's final population.
+
+Storage has no method yet for phase ends or final records; see [Open questions](#open-questions).
+
+- **Order.** Each chain's events come in the order above. Chains have no order relative to one another.
+- **Checkpoints** are saved per chain, only between two iterations (`ChainWriter.save_checkpoint`). When one is saved, storage already holds every draw of the chain up to it. Resuming first drops the draws stored after it (`storage.resume`).
+- **What depends on the capabilities:**
+  - `progress`: progress events come per draw, per chunk, or only at the end.
+  - `live_stats=False`: progress events carry no step stats.
+  - `streaming_output=False`: each chain's draws arrive only when the sampler finishes, still in order. A crash during the run loses them.
+  - `controls`: a sampler that can't checkpoint produces runs that can be restarted but not resumed.
+
+### The canonical loop
+
+`run_chain` runs one chain. For a population step, it runs one shard of a group, and its state is that shard's `PopulationState`. In plain terms:
+
+1. **`step.init` fills the state's caches**, such as the log density and its gradient. A resumed chain starts from the state saved in its checkpoint.
+2. **For each phase, in order:**
+   1. **The phase's adapters start.** Each starts from its hyperparameter's current value. An adapter on a hyperparameter that no earlier phase tuned also receives the initialization result (see [Phases and schedules](#phases-and-schedules)). A chain resumed in the middle of a phase takes its adapter states from the checkpoint instead.
+   2. **Iterations run** until the phase's stop condition holds, the step reports that it is finished, or the sampler ends the phase. In each iteration:
+      1. `step.transition` gives a new state, its stats and its signals;
+      2. each adapter reads its inputs from the signals, updates its state and proposes a value, and the proposed values replace the hyperparameters in the state;
+      3. the draw and its stats go to the chain's output;
+      4. the loop hands control back to the sampler, at a *control point* (see [Driving the loop](#driving-the-loop)).
+   3. **The phase ends.** Each adapter's final value replaces its hyperparameter, and the phase end goes to the output.
+3. **`step.finalize` gives the final records**, which go to the output.
+
+Besides the step, the bundle and the state, the loop uses four types.
+
+**The resolved schedule.** Setup's `resolve_blocks` turns each phase into a `ResolvedPhase`. Each adapter, or `OnBlock`, becomes a slot holding its block's position, so the loop finds the block in the state and the signals by position:
+
+```python
+@dataclass(frozen=True)
+class AdapterSlot:
+    block: int | None             # the position of the adapter's block in a compound step; None otherwise
+    adapter: Adapter
+
+    @property
+    def key(self) -> tuple[int | None, str]:     # the hyperparameter it tunes: block and field name
+        return (self.block, self.adapter.param.name)
+
+
+@dataclass(frozen=True)
+class ResolvedPhase:
+    phase: Phase                     # as written: name, until, warmup, record
+    slots: tuple[AdapterSlot, ...]   # one per entry of phase.adapters, in order
+
+
+ResolvedSchedule = Sequence[ResolvedPhase]   # or an iterable, resolved phase by phase if lazy
+```
+
+**`PhaseProgress`** is the chain's position in the schedule. Stop conditions read it (see [Stop conditions](#stop-conditions)).
+
+**The chain's output.** The sampler gives the loop one `ChainOutput` per chain. It isn't the storage. It is how the sampler carries the chain's draws to storage and its events to the monitor.
+
+```python
+class ChainOutput(Protocol):                     # supplied by the sampler, one per chain
+    def record(self, phase: Phase, state: StepState, stats: Stats) -> None: ...
+    def phase_end(self, phase: Phase, state: StepState) -> None: ...
+    def final(self, records: Records) -> None: ...
+```
+
+- `record` adds the draw to the chain's open batch, unless the phase has `record=False`. It reports progress and warnings to the monitor either way.
+- It closes the batch, and sends it on to be postprocessed and written, when the batch is full, when the phase ends, or when `step.structure(state)` changes (see [The common output format](#the-common-output-format)). A checkpoint, a stop and `final` close it too.
+- In `InlineSampler`, it calls the chain's `ChainWriter` and the monitor directly. In a `ProcessSampler` worker, it calls the chain's `ChainWriter` itself when the storage has `worker_writes`, and otherwise sends each batch to the controller. Progress and warnings go to the controller (see [PyMC's samplers in v1](#pymcs-samplers-in-v1)).
+
+**The control point** is what the loop yields after every iteration. It holds everything a checkpoint needs from the chain.
+
+```python
+@dataclass(frozen=True)
+class ControlPoint:
+    progress: PhaseProgress
+    state: StepState                             # the next iteration consumes it: snapshot() it to keep it
+    adapter_states: tuple[Any, ...] | None       # one per slot of the current phase; None before it starts
+
+    @classmethod
+    def fresh(cls, state: StepState) -> Self:    # a chain that hasn't started yet
+        return cls(PhaseProgress(phase_idx=0), state, None)
+```
+
+The loop:
+
+```python
+def run_chain(
+    step: Step,
+    bundle: CompiledBundle,
+    schedule: ResolvedSchedule,
+    hint: InitResult,
+    output: ChainOutput,
+    start: ControlPoint,                         # ControlPoint.fresh(state), or where a resumed chain stopped
+    comm: Comm = IDENTITY,                       # used by population steps and by adapters that pool
+) -> Generator[ControlPoint, Literal["end_phase"] | None, None]:
+    state = step.init(start.state, bundle)
+    tuned: set[tuple[int | None, str]] = set()   # hyperparameters an earlier phase tuned
+    for phase_idx, rp in enumerate(schedule):
+        first = {s.key for s in rp.slots} - tuned    # tuned here for the first time: they get the hint
+        tuned |= first
+        if phase_idx < start.progress.phase_idx:
+            continue                                 # resuming: this phase had already finished
+        if phase_idx == start.progress.phase_idx and start.adapter_states is not None:
+            progress, adapter_states = start.progress, start.adapter_states   # resuming mid-phase
+        else:
+            progress = PhaseProgress(phase_idx)
+            adapter_states = tuple(
+                s.adapter.init(current(state, s), hint if s.key in first else None)
+                for s in rp.slots
+            )
+        command = None
+        while not (
+            command == "end_phase"                       # sent by the sampler
+            or rp.phase.until.done(progress, run=None)   # run-scoped conditions are the sampler's
+            or step.is_finished(state)
+        ):
+            state, stats, signals = step_once(step, state, bundle, comm)
+            adapter_states = tuple(
+                s.adapter.update(a, s.adapter.read(at(signals, s.block)), comm)
+                for s, a in zip(rp.slots, adapter_states)
+            )
+            state = with_params(
+                state, {s.key: s.adapter.propose(a) for s, a in zip(rp.slots, adapter_states)}
+            )
+            progress = progress.advance()
+            output.record(rp.phase, state, stats)
+            command = yield ControlPoint(progress, state, adapter_states)
+        state = with_params(
+            state, {s.key: s.adapter.final(a) for s, a in zip(rp.slots, adapter_states)}
+        )
+        output.phase_end(rp.phase, state)
+    output.final(step.finalize(state, bundle))
+
+
+def step_once(step, state, bundle, comm):        # a population step also receives comm
+    if isinstance(step, PopulationStep):
+        return step.transition(state, bundle, comm)
+    return step.transition(state, bundle)
+
+
+def at(x, block):                                # a block's entry in a compound's state or signals
+    return x if block is None else x[block]
+
+
+def current(state, slot):                        # the current value of the hyperparameter a slot tunes
+    return slot.adapter.param.get(at(state, slot.block).params)
+
+
+def with_params(state, values):                  # values: {(block, field name): value}
+    ...                                          # replaces those hyperparameters, block by block
+```
+
+- **Every argument is required except `comm`.** For chains that don't interact, it is the identity (see [Cross-chain communication](#cross-chain-communication)).
+- **The loop evaluates only chain-scoped stop conditions.** It calls `until.done` with `run=None`, so a run-scoped condition counts as not done there. The sampler evaluates those and ends the phase (see [Driving the loop](#driving-the-loop)).
+- **The loop never touches storage, the monitor or other chains directly.** Everything leaves through `output`, `comm` and the yielded control points.
+
+### Driving the loop
+
+`run_chain` is a generator. Calling it runs nothing. Each `next()` runs one iteration and returns its `ControlPoint`. Between two calls, the chain waits at a control point, and the sampler acts on it only there:
+
+- **Pause:** stop calling `next()`. **Resume:** call it again.
+- **Checkpoint:** close the chain's open batch, so that storage holds every draw up to the chain's control point. Then snapshot the latest control point, because the next iteration consumes its state (see [RNG and ownership](#rng-and-ownership)), and save it with the chain's `ChainWriter.save_checkpoint`. Independent chains checkpoint on their own; coupled chains at a consistent cut.
+- **Stop:** checkpoint, then close the generator (`close()`).
+- **Cancel:** close the generator without a checkpoint.
+- **End a phase:** call `send("end_phase")` instead of `next()`. The loop ends the current phase without running another iteration, as if its stop condition had held, and goes on with the next phase.
+  - This is how a run-scoped stop condition takes effect. At control points, the sampler evaluates the phase's `until` with a `RunView` of the draws stored so far, and sends `"end_phase"` to each chain once it holds.
+  - Coupled chains get it at the same iteration, on every shard of a group (see [Consistent cuts](#consistent-cuts)).
+
+Everything between two control points is one synchronous unit of work: a sampler can't interrupt an iteration.
+
+**Starting each chain.** A sampler starts each chain from its fresh state, or from where the checkpoint left it:
+
+```python
+start = spec.checkpoint.chains[ch] if spec.checkpoint else ControlPoint.fresh(spec.states[ch])
+loop = run_chain(spec.step, spec.bundle, spec.schedule, spec.hint, output_for(ch), start, comm)
+```
+
+So the `Checkpoint` that `storage.resume()` returns holds each chain's latest snapshotted `ControlPoint`, plus what `begin` recorded, the `InitResult` included (see [Storage](#storage) and [Serialization, checkpoints and resume](#serialization-checkpoints-and-resume)).
+
+**A loop lowered to JAX or numba** has no generator. Its control points are chunk boundaries, every K iterations, and the same rules apply (see [Lowering the loop](#lowering-the-loop-to-an-accelerated-language-future)).
 
 ### PyMC's samplers in v1
 
-| Sampler | Used for | Notes |
+| Sampler | Used for | How it drives the loop |
 |---|---|---|
-| `InlineSampler` | one core, debugging, Pyodide | Runs chains in the calling thread, round-robin. It can be driven synchronously, from an asyncio task (yielding to the event loop between chunks), or one step at a time. |
-| `ProcessSampler` | the default when `cores > 1` | One worker process per running chain, up to `cores` at a time; further chains wait their turn. |
+| `InlineSampler` | one core, debugging, Pyodide | In the calling thread: one `run_chain` generator per chain, advanced round-robin. It can be driven synchronously, from an asyncio task (yielding to the event loop between chunks), or one iteration at a time. Its `ChainOutput` calls each chain's `ChainWriter` and the monitor directly. |
+| `ProcessSampler` | the default when `cores > 1` | One worker process per running chain, up to `cores` at a time; further chains wait their turn. Each worker drives its chain's generator. |
 
 How `ProcessSampler` works:
 
 - **Workers run freely**, with no handshake for each draw. Each worker:
-  - checks its control inbox at control points without blocking;
-  - writes output in chunks, either to shared memory or directly to zarr storage.
+  - drives its chain's `run_chain`, and checks its control inbox at every control point without blocking;
+  - writes its batches through the chain's own `ChainWriter` when the storage has `worker_writes`, and otherwise sends them to the controller;
+  - sends progress and warnings to the controller.
 
   The current `write_next` / `writing_done` handshake only exists because the shared buffer is reused.
 - **A controller thread** in the calling process:
   - waits on all worker pipes plus a wake-up pipe;
   - forwards events to the monitor;
+  - writes the batches of workers that can't write to the storage themselves;
+  - evaluates run-scoped stop conditions, and sends `"end_phase"` through the workers' control inboxes;
   - implements the `RunHandle` controls.
 
   No asyncio event loop is needed internally, so execution behaves identically in scripts, IPython and Jupyter, which already runs its own loop.
@@ -1646,109 +2064,6 @@ Stopping or checkpointing coupled members requires every shard to stop at the sa
 
 Independent chains need no coordination: each chain stops or checkpoints at its own iteration.
 
-## Output: `DrawBatch`, storage and monitor
-
-### The common output format
-
-Every source of draws, internal or external, emits the same chunk type. Storage only ever sees this type.
-
-```python
-@dataclass
-class DrawBatch:
-    chains: np.ndarray                  # chain ids along the leading axis
-    draw_start: int                     # offset along the draw axis
-    phase: str
-    warmup: bool
-    space: Literal["unconstrained_raveled", "unconstrained", "constrained"]
-    values: Mapping[str, np.ndarray]    # (chain, draw, *shape)
-    stats: Mapping[str, np.ndarray]     # (chain, draw, *shape); ArviZ sample_stats names where they exist
-```
-
-The pipeline:
-
-```
-external output ──translator──► DrawBatch ──┐
-internal samplers ────────────► DrawBatch ──┴──bundle.postprocess──► DrawBatch (constrained, with deterministics) ──► storage.write
-```
-
-- External libraries return whatever they like: Arrow tables, dicts of JAX arrays. Their adapter's translator converts that to a `DrawBatch`.
-- PyMC owns postprocessing (unraveling, untransforming, deterministics), so coords, dims and deterministics come out the same regardless of which sampler produced the draws.
-- Postprocessing runs wherever the batch is written, in a worker or in the calling process.
-- Internal samplers emit one batch every N draws. An external sampler that only reports at the end emits one large batch per chain.
-
-### Storage
-
-Every storage subclasses one base class, so PyMC's storages and third-party ones meet the same contract, and the conformance kit checks it. The details are finalized in M3.
-
-```python
-class Storage(ABC):
-    capabilities: ClassVar[StorageCapabilities]
-
-    @abstractmethod
-    def begin(self, spec: RunSpec) -> None: ...
-    @abstractmethod
-    def write(self, batch: DrawBatch) -> None: ...                   # already postprocessed
-    @abstractmethod
-    def save_checkpoint(self, checkpoint: Checkpoint) -> None: ...   # required of every storage
-    @abstractmethod
-    def load_checkpoint(self) -> Checkpoint | None: ...              # None for a new run
-    @abstractmethod
-    def truncate(self, checkpoint: Checkpoint) -> None: ...          # drop draws stored after it, before resuming
-    @abstractmethod
-    def to_datatree(self) -> DataTree: ...                           # includes the latest checkpoint
-    def finalize(self, report: RunReport) -> None: ...               # flush, close, attach the run report
-    def result(self) -> DataTree:                                    # what pymc.sample returns
-        return self.to_datatree()
-
-
-@dataclass(frozen=True)
-class StorageCapabilities:
-    durable: bool              # outlives the process: needed to resume after a crash
-    variable_shapes: bool      # can store draws whose shapes change during a run
-```
-
-| Storage | Replaces | Durable | Checkpoints |
-|---|---|---|---|
-| `DataTreeStorage` (default) | today's in-memory `NDArray` backend and `idata_kwargs` | no | the latest one, in a group of the returned `DataTree`; `DataTreeStorage.from_datatree(idata)` resumes from it |
-| `ZarrStorage(path)` | `trace=ZarrTrace(...)` | yes | written every `checkpoint_every` draws, and whenever the run stops or `RunHandle.checkpoint()` is called |
-
-- **The checkpoint interval is a storage setting**, because the cost of a checkpoint depends on where it is written. The sampler reads it and checkpoints at the next control point.
-- **What a storage can't store raises.** For example, draws whose shapes change during a run go to a storage with `variable_shapes=False`: the write fails with a clear error instead of truncating or padding the data.
-- Whether `pymc.sample` returns `result()`, a `DataTree`, or the storage object itself is an open question.
-
-### Monitors
-
-```python
-class Monitor(ABC):                  # every method is optional; the defaults do nothing
-    def on_start(self, spec: RunSpec, capabilities: SamplerCapabilities) -> None: ...
-    def on_progress(self, event: ProgressEvent) -> None: ...          # chain, iteration, phase, monitored stats
-    def on_phase_end(self, chain: int, phase: Phase) -> None: ...
-    def on_warning(self, warning: SamplingWarning) -> None: ...
-    def on_finish(self, status: str, report: RunReport) -> None: ...  # includes convergence checks
-```
-
-| Monitor | Purpose |
-|---|---|
-| `ProgressBarMonitor` | today's progress bar; the default in interactive sessions |
-| `FileMonitor(path)` | appends progress, phase ends, warnings and the final report to a log file; the default in non-interactive sessions |
-| `CallbackMonitor(fn)` | keeps `callback=` working during its deprecation |
-| `SilentMonitor` | what `progressbar=False` selects |
-
-Passing several monitors, `monitor=[ProgressBarMonitor(), FileMonitor("run.log")]`, sends every event to each of them.
-
-**Non-interactive sessions.** A batch job (SLURM, `nohup`, CI) has no terminal to draw a progress bar on, so today its progress is effectively lost. The default monitor is chosen at setup:
-
-- a `ProgressBarMonitor` when stdout is a terminal, or when the code runs in a Jupyter or IPython kernel;
-- a `FileMonitor` otherwise. Its file goes next to durable storage if there is one (`run.zarr` → `run.zarr.log`), or into the working directory, named after the run. The path is logged through the `pymc` logger when the run starts.
-
-**How `FileMonitor` writes.**
-
-- **Writes are serialized by a lock.** Events can arrive from the sampler's controller thread, from the caller's thread through the `RunHandle`, and from several runs sharing one log file. The monitor holds a `threading.Lock` around each write, plus an advisory file lock when several processes append to the same file (`fcntl.flock`, or the `filelock` package for portability).
-- **Each event is one complete line**, written in a single call and flushed immediately. Lines from different writers never interleave, and the file is up to date if the job is killed.
-- **Progress lines are rate-limited** to at most one every `interval` seconds per chain. Phase ends, warnings and the final report are always written.
-
-External samplers will be the stress test for both contracts. They report at a coarser granularity, they can't honour every control, and they bring their own output formats.
-
 ## Plugins: external steps and samplers
 
 ### What an external library provides
@@ -1786,6 +2101,9 @@ class NutpieSampler(Sampler):
 
     def __init__(self, *, cores=None, ...): ...       # loop settings only
 
+    def default_step(self, model):                    # so pm.sample(sampler="nutpie") needs no step
+        return NutpieNUTS()
+
     def check_supports(self, step, settings):
         if not isinstance(step, NutpieNUTS):
             raise UnsupportedStep(...)
@@ -1796,7 +2114,7 @@ class NutpieSampler(Sampler):
         tune, draws = tune_and_draws(spec.schedule)            # rejects anything but (warmup, sample)
         run = start_library_run(spec.bundle.compiled_model, spec.step, tune=tune, draws=draws,
                                 chains=len(spec.states), seed=..., blocking=False)
-        return ExternalRunHandle(run, translate=to_draw_batches, storage=storage, monitor=monitor)
+        return ExternalRunHandle(run, translate=to_raw_draws, storage=storage, monitor=monitor)
 ```
 
 ### Entry points: plugging in without changing PyMC
@@ -1956,8 +2274,8 @@ def test_nutpie_sampler():
 | Adapters | Pure; frozen in non-adaptive phases; a covariance adapter recovers a known covariance on a Gaussian. For `validity="diminishing"`, the parameter changes shrink as declared. |
 | Population (SPMD) | Runs with 1, 2 and 3 shards agree; replicated state is identical on every shard. |
 | Composition | Invariance still holds inside a compound step alongside a reference step. |
-| Storage | Draws and checkpoints round-trip; after a simulated crash, `truncate` plus resume reproduces an uninterrupted run; `to_datatree()` includes the latest checkpoint; what `capabilities` excludes, such as varying shapes, raises. |
-| External samplers | The controls listed in `capabilities` work (pause stops progress; cancel leaves valid partial output); events arrive in order; translated batches validate against `DrawBatch`; draw counts match. |
+| Storage | Draws and checkpoints round-trip; after a simulated crash, `resume` reproduces an uninterrupted run; a `ChainWriter` pickles when `worker_writes` is set; a second run on a locked storage raises; `to_datatree()` includes the latest checkpoint; what `capabilities` excludes, such as varying shapes, raises. |
+| External samplers | The controls listed in `capabilities` work (pause stops progress; cancel leaves valid partial output); events arrive in order; translated batches validate against `RawDraws`; draw counts match. |
 | Calibration (optional, heavy) | SBC. |
 
 The kit builds on `StepMethodTester` in `tests/helpers.py`, which already round-trips `sampling_state`.
@@ -1968,7 +2286,7 @@ The design allows the canonical loop to run in JAX or numba, provided three cond
 
 1. **The state is pure.** This design already guarantees it, with counter-based RNG keys replacing `np.random.Generator` at that point.
 2. **The step's `transition` and the adapters can be expressed in the target language.** That holds when `transition` is itself a PyTensor graph, which could then live *in the bundle* as a compiled `step_k` that scans over K steps, or when the step provides a lowered implementation.
-3. **Side effects happen only at chunk boundaries:** K compiled steps, then one `DrawBatch` back in Python, followed by monitor events and control checks.
+3. **Side effects happen only at chunk boundaries:** K compiled steps, then one `RawDraws` per chain back in Python, followed by monitor events and control checks.
 
 This is why `SamplerCapabilities.progress` has a `"per_chunk"` value, and why steps are not allowed to call back into storage or monitors from inside `transition`.
 
@@ -1977,7 +2295,9 @@ This is why `SamplerCapabilities.progress` has a `"per_chunk"` value, and why st
 - The names `Step` and `Sampler`, or the alternative `Sampler` and `Executor` (see [Naming: `Step` and `Sampler`](#naming-step-and-sampler-open-for-discussion)).
 - Where `pm.NUTS`, `pm.Metropolis` and the other public names point once new steps exist: the legacy classes until a deprecation, or the new steps, with the legacy classes moved to a legacy module.
 - The Storage and Monitor contracts, to be settled in M3, using the external samplers as the stress test.
-- What `pymc.sample` returns: a `DataTree`, as today, or the run's `Storage` object, which converts to one. To be decided with the storage prototype in M3.
+- How storage receives what a chain hands over besides its draws: the hyperparameters each phase ends with, such as the tuned step size and mass matrix, and the step's final records, such as SMC's marginal-likelihood estimate (`ChainOutput.phase_end` and `final`). `Storage` has no method for either yet.
+- How a storage that workers write to grows when the number of draws isn't known in advance, as with an ESS or wall-time stop condition. Resizing a zarr array writes its metadata, which two workers can't do at once. The options are to allocate an upper bound and trim it in `finalize`, or to keep one array per chain and join them in `to_datatree`. A storage that can't grow would need a capability, so that setup can reject such a schedule.
+- Whether the default `DataTreeStorage` should keep its arrays in shared memory, so that `ProcessSampler` workers write to it directly: today's shared buffer without the per-draw handshake. It would need its size up front, or one shared-memory segment per batch.
 - Whether `cores` and `progressbar` stay as permanent shorthands, and how long the deprecation period for the other superseded arguments lasts.
 - Where `FileMonitor` writes by default when there is no durable storage, and whether its lines are plain text or JSON.
 - The public/internal split of modules.
