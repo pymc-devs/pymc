@@ -205,6 +205,8 @@ def plot_gp_dist(
     ax : Matplotlib axes
     """
     import matplotlib.pyplot as plt
+    from matplotlib.cbook import normalize_kwargs
+    from matplotlib.lines import Line2D
 
     if fill_kwargs is None:
         fill_kwargs = {}
@@ -225,10 +227,13 @@ def plot_gp_dist(
         upper = np.percentile(samples, p, axis=1)
         lower = np.percentile(samples, 100 - p, axis=1)
         color_val = colors[i]
-        ax.fill_between(x, upper, lower, color=cmap(color_val), alpha=fill_alpha, **fill_kwargs)
+        style = {"color": cmap(color_val), "alpha": fill_alpha, **fill_kwargs}
+        ax.fill_between(x, upper, lower, **style)
     if plot_samples:
         # plot a few samples
         idx = np.random.randint(0, samples.shape[1], 30)
-        ax.plot(x, samples[:, idx], color=cmap(0.9), lw=1, alpha=samples_alpha, **samples_kwargs)
+        style = {"color": cmap(0.9), "linewidth": 1, "alpha": samples_alpha}
+        style.update(normalize_kwargs(samples_kwargs, Line2D))
+        ax.plot(x, samples[:, idx], **style)
 
     return ax
