@@ -124,6 +124,8 @@ def test_warning_stat_stored_as_typed_columns(store):
 
 
 def test_warnings_include_warmup_after_split(store):
+    # Warmup groups are now created from the start, not split after sampling is done.
+    # This test has been modified to reflect this. Consider removing it in the future.
     warning = SamplerWarning(WarningType.BAD_ACCEPTANCE, "message", "warn", step=None)
     with pm.Model() as model:
         a = pm.Normal("a")
@@ -138,8 +140,6 @@ def test_warnings_include_warmup_after_split(store):
         trace.straces[0].record(point, stats, in_warmup=draw < 2)
 
     expected = [[warning] * 5]
-    assert trace.warnings == expected
-    trace.split_warmup_groups()
     assert trace.warnings == expected
 
 
@@ -287,14 +287,18 @@ def test_record(model, model_step, include_transformed, draws_per_chunk, store):
     # Assert that init was successful
     expected_groups = {
         "_sampling_state",
+        "warmup_sample_stats",
         "sample_stats",
+        "warmup_posterior",
         "posterior",
         "constant_data",
         "observed_data",
     }
     if include_transformed:
         expected_groups.add("unconstrained_posterior")
-    assert {group_name for group_name, _ in trace.root.groups()} == expected_groups
+        expected_groups.add("warmup_unconstrained_posterior")
+    actual_groups = {group_name for group_name, _ in trace.root.groups()}
+    assert actual_groups == expected_groups
 
     # Record samples from the ZarrChain
     manually_collected_warmup_draws = []
@@ -316,23 +320,6 @@ def test_record(model, model_step, include_transformed, draws_per_chunk, store):
         trace.straces[0].record(point, stats, in_warmup=tuning)
     assert {group_name for group_name, _ in trace.root.groups()} == expected_groups
 
-    # Assert split warmup
-    trace.split_warmup("posterior")
-    trace.split_warmup("sample_stats")
-    expected_groups = {
-        "_sampling_state",
-        "sample_stats",
-        "posterior",
-        "warmup_sample_stats",
-        "warmup_posterior",
-        "constant_data",
-        "observed_data",
-    }
-    if include_transformed:
-        trace.split_warmup("unconstrained_posterior")
-        expected_groups.add("unconstrained_posterior")
-        expected_groups.add("warmup_unconstrained_posterior")
-    assert {group_name for group_name, _ in trace.root.groups()} == expected_groups
     # trace.consolidate()
 
     # Assert observed data is correct
@@ -409,7 +396,7 @@ def test_record(model, model_step, include_transformed, draws_per_chunk, store):
             }[posterior_dim]
         np.testing.assert_array_equal(trace.posterior[posterior_dim][:], model_coord)
 
-    # Assert sample stats have correct shape
+    # Assert sample stats match
     stats_bijection = trace.straces[0].stats_bijection
     for draw_idx, (draw, stat) in enumerate(
         zip(manually_collected_draws, manually_collected_stats)
@@ -486,12 +473,12 @@ def test_record(model, model_step, include_transformed, draws_per_chunk, store):
 
 @pytest.mark.parametrize("tune", [0, 5, 10])
 def test_split_warmup(tune, model, model_step, include_transformed, store):
+    # Warmup groups are now created from the start, not split after sampling is done.
+    # This test has been modified to reflect this. Consider removing it in the future.
     trace = ZarrTrace(store=store, include_transformed=include_transformed)
     draws = 10 - tune
     trace.init_trace(chains=1, draws=draws, tune=tune, model=model, step=model_step)
 
-    trace.split_warmup("posterior")
-    trace.split_warmup("sample_stats")
     assert trace.root["posterior"]["draw"].shape[0] == draws
     assert trace.root["sample_stats"]["draw"].shape[0] == draws
     if tune == 0:
@@ -500,9 +487,6 @@ def test_split_warmup(tune, model, model_step, include_transformed, store):
     else:
         assert trace.root["warmup_posterior"]["draw"].shape[0] == tune
         assert trace.root["warmup_sample_stats"]["draw"].shape[0] == tune
-
-        with pytest.raises(RuntimeError):
-            trace.split_warmup("posterior")
 
         for var_name, posterior_array in trace.posterior.arrays():
             dims = posterior_array.metadata.dimension_names
@@ -696,3 +680,42 @@ def test_sampling_consistency(
             random_seed=random_seed,
         )
     xr.testing.assert_equal(parallel_idata.posterior, sequential_idata.posterior)
+
+
+@pytest.fixture
+def write_only_store():
+    class emulatedStore(dict):
+        """Emulate Zarr.Store, raise AssertionError on reads (except metadata)."""
+
+        _allow_endswith_list = ".json .zmetadata .zattrs .zgroup".split()
+        _allow_startswith_list = "_sampling_state/".split()
+
+        def __getitem__(self, key):
+            if not (
+                any(key.endswith(s) for s in emulatedStore._allow_endswith_list)
+                or any(key.startswith(s) for s in emulatedStore._allow_startswith_list)
+            ):
+                raise AssertionError(f"Unexpected read of key '{key}'")
+            return super().__getitem__(key)
+
+    return emulatedStore()
+
+
+def test_no_eager_read(model, write_only_store):
+    # Assert that sampled data storred by ZarrTrace is not read unncessarily into main memory,
+    # which allows us to produce larger datasets than fit into RAM.
+    # Use the `emulatedStore` dictionary subclass, which raises on (some) reads.
+    # It is important that `tune` and `draws` are multiples of `chunk_size`,
+    # because Zarr reads a chunk when a write operation does not completely overwrite it.
+    chunk_size = 10
+    trace = ZarrTrace(store=write_only_store, draws_per_chunk=chunk_size)
+    with model as m:
+        pm.sample(
+            tune=3 * chunk_size,
+            draws=2 * chunk_size,
+            chains=1,
+            cores=1,
+            trace=trace,
+            return_inferencedata=False,
+            compute_convergence_checks=False,
+        )

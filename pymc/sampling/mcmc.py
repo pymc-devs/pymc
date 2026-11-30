@@ -1270,9 +1270,6 @@ def _sample_return(
         )
 
     if isinstance(traces, _ZarrTraceBase):
-        # Split warmup from posterior samples
-        traces.split_warmup_groups()
-
         # Set sampling time
         traces.sampling_time = t_sampling
 
