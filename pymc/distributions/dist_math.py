@@ -154,6 +154,10 @@ def _std_normal_lccdf(z):
     # Switch evaluates both branches, so both come from one erfcx:
     # erfc(|z| / sqrt(2)) = exp(-z**2 / 2) * erfcx(|z| / sqrt(2)).
     # |z| as a switch, since abs has gradient 0 at z = 0.
+    # Below z = -40 the z < 0 branch is exactly 0, as exp(-z**2 / 2) underflows.
+    # Clipping there changes no value, but keeps z = -inf out of that product,
+    # whose gradient would otherwise be inf * 0 = nan.
+    z = pt.maximum(z, -40.0)
     u = pt.erfcx(pt.switch(pt.lt(z, 0.0), -z, z) / math.sqrt(2))
     return pt.switch(
         pt.lt(z, 0.0),

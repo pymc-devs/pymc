@@ -178,6 +178,11 @@ def test_normal_lcdf_lccdf(lower):
         grad, s * np.exp(-(z**2) / 2 - np.log(2 * np.pi) / 2 - expected), rtol=1e-12
     )
 
+    # At the infinite end where the value is 0, the gradient must be 0, not nan
+    value, grad = fn(np.array([s * np.inf]))
+    np.testing.assert_array_equal(value, [0.0])
+    np.testing.assert_array_equal(grad, [0.0])
+
 
 def test_multinomial_check_parameters():
     x = np.array([1, 5])
