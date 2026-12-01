@@ -145,7 +145,7 @@ The milestones are ordered by dependency, and each one leaves `main` releasable.
 | **M0** Contracts | A `pymc.sampling.api` module with the dataclasses and ABCs in this document, and `API_VERSION = 0`. No behaviour change. | — | The types import, and this document matches them. |
 | **M1** Canonical loop | `InlineSampler`; the phase and schedule machinery; a `LegacyStep` adapter so every existing `BlockedStep` runs in the new loop; conformance kit v0 (contract, purity, resumability, invariance). | M0 | All existing step methods sample through `InlineSampler` via `LegacyStep`. A ported random-walk Metropolis passes the kit. |
 | **M2** HMC split *(optional)* | NUTS and HMC ported as stateless steps. `DualAveraging`, `WindowedDiag`, `WindowedFull`, … extracted from `QuadPotential*`. `InitStrategy`, plus translation of the `init=` strings. | M1 | Posterior regression tests match legacy NUTS. Every legacy `init` string maps to an initialization plus NUTS's `mass_matrix_adapter`. |
-| **M3** Output and monitoring | `RawDraws`, `DrawBatch` and bundle `postprocess`. The `Storage` and `Monitor` base classes and their contracts, finalized here. Two storages: in-memory (`DataTreeStorage`, the default) and zarr (`ZarrStorage`); both persist the sampler state. Monitors: a progress bar matching today's, a `FileMonitor` that is the default in non-interactive sessions, and the adapter that keeps `callback=` working during its deprecation. | M1 | Steps run through `LegacyStep` produce the same `DataTree` on the old and new output paths. Both storages pass the kit's storage checks, including the checkpoint round trip. Without a terminal (a batch job), the default monitor writes progress to a file. |
+| **M3** Output and monitoring | `RawDraws`, `DrawBatch` and bundle `postprocess`. The `Storage` and `Monitor` base classes and their contracts, finalized here. Two storages: in-memory (`DataTreeStorage`, the default) and zarr (`ZarrStorage`); both persist the sampler state. Monitors: a progress bar and log lines matching today's, a `FileMonitor` that is the default in non-interactive sessions, and the adapter that keeps `callback=` working during its deprecation. | M1 | Steps run through `LegacyStep` produce the same `DataTree` on the old and new output paths. Both storages pass the kit's storage checks, including the checkpoint round trip. Without a terminal (a batch job), the default monitor writes progress to a file. |
 | **M4** Process sampler and non-blocking API | `ProcessSampler` with free-running workers; `RunHandle` with pause, resume, stop, cancel and checkpoint; resume from storage, including after a crash; `start_sampling` and `sample_async`. `pymc.sample` is routed through the new stack: still blocking, still returning a `DataTree`, with the superseded arguments translated under a deprecation warning. | M3; M2 if included | The test suite passes on the new stack. With legacy steps and the same seed, the new stack reproduces today's draws. A run resumed after `stop()`, or after its process was killed, is bitwise identical to an uninterrupted one (same machine and backend). |
 | **M5** Plugins and external samplers | The entry-point registry with its security rules; adapters for nutpie, numpyro and blackjax, each providing its library's `Step`s and `Sampler`; `nuts_sampler=` deprecated in favour of `sampler=`; sampler conformance checks. | M3, M4 | The deprecated `nuts_sampler="nutpie"` and `sampler="nutpie"` produce the same run. The three adapters pass the kit. |
 | **M6** Population tier | `Comm` (inline and process), consistent cuts, SMC, ChEES, and DEMetropolis moved off `PopulationStepper`. | M4 | SMC and DEMetropolis results match legacy. Runs with 1, 2 and 3 shards agree. |
@@ -243,7 +243,7 @@ One handle type covers both PyMC's samplers and external ones, and each sampler 
 
 Step states are explicit, serializable and self-contained, RNG included. Every storage persists them, so a run can be resumed later: after a deliberate stop, from a returned `DataTree`, or after a crash, from the last checkpoint in durable storage.
 
-Monitors receive typed events and declared statistics instead of per-step callbacks. Progress display, logging and early-stopping rules (for example, stop at an ESS target) all become pluggable. In a non-interactive session, such as a batch job, the default monitor writes progress to a file instead of drawing a progress bar nobody sees.
+Monitors receive typed events and declared statistics instead of per-step callbacks. Progress display and logging become pluggable, and stopping early, for example at an ESS target, is a stop condition of the schedule. In a non-interactive session, such as a batch job, the default monitor writes progress to a file instead of drawing a progress bar nobody sees.
 
 ### 7. Cross-chain methods as first-class citizens
 
@@ -325,7 +325,7 @@ def sample(
     chains: int | None = None,
     cores: int | None = None,                  # shorthand for the default ProcessSampler(cores=...)
     random_seed: RandomState = None,
-    progressbar: bool = True,                  # shorthand: False selects a silent monitor
+    progressbar: bool | ProgressBarOptions = True,   # shorthand for the default monitors
     model: Model | None = None,
     step: Step | BlockedStep | Sequence[Step | BlockedStep] | None = None,  # legacy steps run via LegacyStep
     sampler: Sampler | str | None = None,
@@ -339,7 +339,7 @@ def sample(
     compile_kwargs: dict | None = None,
     **deprecated,                              # superseded arguments: translated with a FutureWarning;
                                                # any other name raises TypeError
-) -> DataTree:                                 # or the run's Storage; decided in M3
+) -> DataTree:                                 # storage.result()
     return start_sampling(...same arguments...).result()     # blocks; re-raises errors; Ctrl+C → stop()
 
 
@@ -374,7 +374,8 @@ def start_sampling(draws=1000, *, model=None, step=None, sampler=None, init="aut
         reject_conflicts(checkpoint, c)
         spec = checkpoint.to_run_spec(model)        # rebuilds the bundle; checks its fingerprint
         sampler = resolve_sampler(c.sampler or checkpoint.sampler_name)
-        return sampler.start(spec, c.storage, c.monitor or default_monitor(sampler.capabilities))
+        monitor = c.monitor if c.monitor is not None else default_monitors(c.progressbar, c.storage)
+        return sampler.start(spec, c.storage, monitor)
 
     # 2. Components
     sampler = resolve_sampler(c.sampler)                # str → plugin registry (see "Plugins")
@@ -417,7 +418,7 @@ def start_sampling(draws=1000, *, model=None, step=None, sampler=None, init="aut
 
     # 6. Output, then start
     storage = c.storage or default_storage(model, bundle.space)
-    monitor = c.monitor or default_monitor(sampler.capabilities)
+    monitor = c.monitor if c.monitor is not None else default_monitors(c.progressbar, storage)
     spec = RunSpec(step=step, bundle=bundle, states=states, schedule=schedule, hint=init_result)
     storage.begin(spec)
     return sampler.start(spec, storage, monitor)
@@ -436,14 +437,14 @@ The flow is the same for PyMC's steps and for external libraries. An external li
 | `initvals` | kept | the root of the initialization pipeline: `SupportPoint(initvals=...)` |
 | `step` | kept | the `Step`; legacy `BlockedStep`s are wrapped in `LegacyStep` |
 | `cores` | kept, as a shorthand | `ProcessSampler(cores=...)` by default; any other sampler must declare that it honours `cores`, or it raises |
-| `progressbar` | kept, as a shorthand | `False` selects a silent monitor |
+| `progressbar` | kept, as a shorthand | shapes the default monitors: `False` leaves out the progress bar or file, and a string such as `"combined"` configures the bar (see [Monitors](#monitors)) |
 | `init` | kept; strings deprecated | an `InitStrategy` or a pipeline of them; a string becomes an initialization plus NUTS's `mass_matrix_adapter` (table below) |
 | `**kwargs` for steps (`target_accept`, `nuts={...}`) | deprecated | the step's constructor: `step=pm.NUTS(target_accept=0.9)` |
 | `n_init`, `jitter_max_retries` | deprecated | the init stages' arguments: `ADVI(n=...)`, `SupportPoint(jitter=True, max_retries=...)` |
 | `nuts_sampler`, `nuts_sampler_kwargs` | deprecated | `sampler="nutpie"`; the adapter splits `nuts_sampler_kwargs` between its step (`NutpieNUTS(...)`) and its sampler (`NutpieSampler(...)`) |
 | `mp_ctx`, `blas_cores` | deprecated | `ProcessSampler(mp_ctx=..., blas_cores=...)` |
-| `progressbar_theme`, `quiet`, `callback` | deprecated | monitors: `ProgressBarMonitor(theme=...)`, `CallbackMonitor(fn)`, … |
-| `compute_convergence_checks` | deprecated | whether the monitors' final report includes convergence checks |
+| `progressbar_theme`, `quiet`, `callback` | deprecated | monitors: `ProgressBarMonitor(theme=...)`; `quiet=True` leaves out `LogMonitor`; `CallbackMonitor(fn)` |
+| `compute_convergence_checks` | deprecated | whether the run report includes convergence checks (`RunReport.convergence`) |
 | `trace`, `var_names`, `discard_tuned_samples`, `keep_warning_stat`, `idata_kwargs` | deprecated | the storage: `ZarrStorage(...)` in place of `trace=ZarrTrace(...)`, otherwise `DataTreeStorage(var_names=..., ...)` |
 | `return_inferencedata` | deprecated, then removed along with `MultiTrace` | — |
 
@@ -609,7 +610,7 @@ class Stat:
     dtype: np.dtype
     shape: tuple[int | None, ...] = ()
     arviz_name: str | None = None      # e.g. "diverging", "tree_depth", "energy"
-    monitor: bool = False              # shown in progress reports by default
+    monitor: Literal["last", "sum", "mean"] | None = None   # shown in progress; how to summarize it
     warning: bool = False              # e.g. divergence details, routed to the monitor's warnings
 
 
@@ -653,7 +654,7 @@ class RWState(StepState[RWParams]):
 class RandomWalk(Step[RWState, LogpBundle, RWParams, RWSignals]):
     State, Bundle, Params, Signals = RWState, LogpBundle, RWParams, RWSignals
     stats = {"accepted": Stat(np.bool_),
-             "accept_prob": Stat(np.float64, arviz_name="acceptance_rate", monitor=True)}
+             "accept_prob": Stat(np.float64, arviz_name="acceptance_rate", monitor="mean")}
     requirements = Requirements(space="any", gradient=False, values="continuous")
 
     def default_params(self, bundle, hint):
@@ -1434,6 +1435,7 @@ Before it, setup rejects an explicit schedule passed together with a step or blo
 class StopCondition(Protocol):
     scope: Literal["chain", "run"]
     def done(self, progress: PhaseProgress, run: RunView | None) -> bool: ...
+    def max_iterations(self) -> int | None: ...   # the bound it sets on a phase, if any
     def __or__(self, other: "StopCondition") -> "StopCondition": ...
     def __and__(self, other: "StopCondition") -> "StopCondition": ...
 
@@ -1642,36 +1644,110 @@ idata = pm.sample(storage=storage)       # idata is storage.result(); storage no
 
 ### Monitors
 
+A monitor shows how a run is going while it runs: how many draws each chain has taken, which phase of the schedule each chain is in, and which warnings have come through. At the end, it reports how the run finished.
+
+Monitors only observe. They never change the run: draws go to storage, and stopping early is a stop condition of the schedule (see [Stop conditions](#stop-conditions)).
+
+**The events.** Every sampler, PyMC's or an external one, reports at most the same five events, so one monitor works with all of them. Each event has its own standard arguments:
+
+| Event | Method | When | What it receives |
+|---|---|---|---|
+| start | `on_start(info)` | once, before any chain's first iteration | `RunInfo`: the sampler, the step, the schedule, and where each chain starts |
+| progress | `on_progress(event)` | for each chain, regularly while it runs | `ProgressEvent`: the chain, its position in the schedule, and its monitored stats |
+| phase end | `on_phase_end(event)` | for each chain, after a phase's last iteration and before the next phase's first | `ProgressEvent`: the same, with the phase's final values |
+| warning | `on_warning(warning)` | when a chain reports a warning | `SamplingWarning`: the chain, where it was, and the warning |
+| finish | `on_finish(report)` | once, after every chain has ended and after `storage.finalize` | `RunReport` (see [Storage](#storage)) |
+
 ```python
-class Monitor(ABC):                  # every method is optional; the defaults do nothing
-    def on_start(self, spec: RunSpec, capabilities: SamplerCapabilities) -> None: ...
-    def on_progress(self, event: ProgressEvent) -> None: ...          # chain, iteration, phase, monitored stats
-    def on_phase_end(self, chain: int, phase: Phase) -> None: ...
+class Monitor:                                   # every method is optional; the defaults do nothing
+    progress_interval: float = 0.1               # seconds: the most often it wants progress
+
+    def on_start(self, info: RunInfo) -> None: ...
+    def on_progress(self, event: ProgressEvent) -> None: ...
+    def on_phase_end(self, event: ProgressEvent) -> None: ...
     def on_warning(self, warning: SamplingWarning) -> None: ...
-    def on_finish(self, status: str, report: RunReport) -> None: ...  # includes convergence checks
+    def on_finish(self, report: RunReport) -> None: ...
+
+
+@dataclass(frozen=True)
+class RunInfo:
+    sampler: str                                 # Sampler.name
+    capabilities: SamplerCapabilities            # e.g. progress per draw, per chunk or only at the end
+    step: Step                                   # its name, its blocks and its declared stats
+    schedule: ResolvedSchedule                   # phase names; a phase's length, when it is known,
+                                                 # is phase.until.max_iterations()
+    start: Mapping[int, PhaseProgress]           # chain → where it starts: phase 0, unless resuming
+
+
+@dataclass(frozen=True)
+class ProgressEvent:
+    chain: int
+    progress: PhaseProgress                      # phase index, iterations in the phase, seconds in it
+    stats: Mapping[str, Any]                     # the stats declared with monitor=, summarized over the
+                                                 # phase; empty when the sampler has no live_stats
+
+
+@dataclass(frozen=True)
+class SamplingWarning:
+    chain: int
+    progress: PhaseProgress                      # where the chain was when the warning fired
+    warning: SamplerWarning                      # today's class, as the step's warning stat holds it
 ```
 
-| Monitor | Purpose |
-|---|---|
-| `ProgressBarMonitor` | today's progress bar; the default in interactive sessions |
-| `FileMonitor(path)` | appends progress, phase ends, warnings and the final report to a log file; the default in non-interactive sessions |
-| `CallbackMonitor(fn)` | keeps `callback=` working during its deprecation |
-| `SilentMonitor` | what `progressbar=False` selects |
+- **The draws taken** are in each event's `progress`: the iterations done in the current phase. A monitor adds up the earlier phases from their phase ends.
+- **A phase's length is known when its stop condition bounds it.** `Iterations(1000)` does, `EssAtLeast(400)` doesn't, and `Iterations(2000) | EssAtLeast(400)` is bounded by 2,000. A progress bar shows a phase without a bound as a bar without a total.
+- **Warnings come from the step.** A stat declared with `warning=True` that fires during an iteration, such as a divergence's details, becomes a `SamplingWarning`. The run's convergence checks come once, in the report.
+- **The run handle's `progress()` returns the same events:** each chain's latest `ProgressEvent` (see [The run handle](#the-run-handle)).
 
-Passing several monitors, `monitor=[ProgressBarMonitor(), FileMonitor("run.log")]`, sends every event to each of them.
+**When and where the methods are called.**
 
-**Non-interactive sessions.** A batch job (SLURM, `nohup`, CI) has no terminal to draw a progress bar on, so today its progress is effectively lost. The default monitor is chosen at setup:
+- **Only in the calling process, one call at a time.** A monitor is never pickled. `InlineSampler` calls it from the thread that drives the chains, `ProcessSampler` from its controller thread, and an external sampler from the thread that translates its library's progress (if there is any). A monitor needs no lock for its own state.
+- **The order is fixed.** `on_start` comes first and `on_finish` last, and nothing comes before or after them. Each chain's events come in order: a phase's progress events, then its phase end, then the next phase's. Chains have no order relative to one another.
+- **`on_finish` is always called**, also when the run is stopped, cancelled or fails: `report.status` says which. Only a calling process that dies skips it.
+- **Monitor methods must return quickly.** They run on the thread that drives the chains or forwards their batches, so a slow monitor slows the run.
+- **A monitor that raises is logged and dropped** for the rest of the run. The run and the other monitors go on.
 
-- a `ProgressBarMonitor` when stdout is a terminal, or when the code runs in a Jupyter or IPython kernel;
-- a `FileMonitor` otherwise. Its file goes next to durable storage if there is one (`run.zarr` → `run.zarr.log`), or into the working directory, named after the run. The path is logged through the `pymc` logger when the run starts.
+**Progress is thinned where the chain runs.** Today every draw's stats go to the calling process, where the progress bar picks what to show. Instead, the sampler's `ChainOutput` (see [The canonical loop](#the-canonical-loop)) does this next to the chain:
 
-**How `FileMonitor` writes.**
+- **It summarizes the stats over the phase.** Each stat declared with `monitor=` says how: `"last"` for a step size, `"sum"` for a count such as divergences, `"mean"` for an acceptance rate. Steps keep no counters (see [The contract](#the-contract)), so the sampler keeps the summaries. They replace each step's `_progressbar_config` and `_make_progressbar_update_functions`.
+- **It sends a progress event at most every `progress_interval` seconds**, at a control point. A chain's last position is always sent, and phase ends and warnings are never held back.
+- **Because the stats are summaries, a skipped event loses nothing.** A monitor can thin progress further on its own, as `FileMonitor` does.
+- **So what workers send to the calling process doesn't grow with the number of draws**, only with the run's length in seconds.
 
-- **Writes are serialized by a lock.** Events can arrive from the sampler's controller thread, from the caller's thread through the `RunHandle`, and from several runs sharing one log file. The monitor holds a `threading.Lock` around each write, plus an advisory file lock when several processes append to the same file (`fcntl.flock`, or the `filelock` package for portability).
-- **Each event is one complete line**, written in a single call and flushed immediately. Lines from different writers never interleave, and the file is up to date if the job is killed.
-- **Progress lines are rate-limited** to at most one every `interval` seconds per chain. Phase ends, warnings and the final report are always written.
+**PyMC's monitors.**
 
-External samplers will be the stress test for both contracts. They report at a coarser granularity, they can't honour every control, and they bring their own output formats.
+| Monitor | What it does | Replaces |
+|---|---|---|
+| `ProgressBarMonitor(display=..., theme=...)` | one bar per chain, or one for all, with a column for each monitored stat. A chain's bar turns red at its first warning, as it does today at its first divergence. | today's progress bars for MCMC, nutpie and SMC; `progressbar_theme`; the `progressbar="combined"`, `"split+stats"`, … displays |
+| `LogMonitor()` | through the `pymc` logger: a line when the run starts and one when it finishes, each warning at its level, and the convergence checks | today's log lines, such as `Multiprocess sampling (4 chains in 4 jobs)` and `Sampling 4 chains for … took 12 seconds`, and `log_warning_stats` |
+| `FileMonitor(path, interval=30, level="warning")` | appends each event to a file as one line: progress at most every `interval` seconds per chain, every phase end, warnings at or above its level, and the report | nothing: today a batch job loses its progress |
+| `CallbackMonitor(fn)` | calls `fn(trace=..., draw=...)` after every draw, as `callback=` does today | `callback=`, during its deprecation |
+
+- **`ProgressBarMonitor` keeps today's display backends:** rich in a terminal and in Jupyter, and marimo's own in marimo. One monitor serves every sampler, since they all report the same events. Today nutpie and SMC each have their own progress bar manager.
+- **`CallbackMonitor` is the one monitor that needs every draw.** While it is in use, PyMC's samplers send every draw to the calling process, as they do today. External samplers raise for it, as `nuts_sampler` does today. A `KeyboardInterrupt` raised in `fn` stops the run, as it does today.
+
+**Several monitors at once.** `monitor=[ProgressBarMonitor(), FileMonitor("run.log")]` sends every event to each monitor, in the list's order. Setup wraps the list in a `Monitors` object, so a sampler always receives one monitor. Its `progress_interval` is the smallest of theirs. A monitor that is dropped after raising doesn't affect the others.
+
+**The default monitors.** Setup chooses them:
+
+- **In an interactive session**, when stdout is a terminal or the code runs in a Jupyter, IPython or marimo kernel: `ProgressBarMonitor()` and `LogMonitor()`.
+- **Otherwise**, as in a batch job (SLURM, `nohup`, CI), which has no terminal to draw a bar on: `FileMonitor(path)` and `LogMonitor()`. The file goes next to durable storage if there is one (`run.zarr` → `run.zarr.log`), or into the working directory, named after the run. The path is logged through the `pymc` logger when the run starts.
+- **`progressbar` only shapes the defaults.** `False` leaves out the progress monitor, bar or file. A string such as `"combined"` configures the bar.
+- **`quiet=True`**, deprecated, leaves out `LogMonitor`.
+- **`monitor=` replaces the defaults.** `monitor=[]` is a silent run. Passing `progressbar` together with `monitor=` raises.
+
+**How `FileMonitor` writes without getting in the way of other writers.**
+
+- **A run has one writer.** Only the calling process writes, and only one event at a time (see above). Workers never touch the file.
+- **By default, each run has its own file.**
+  - Next to durable storage, the storage's lock already keeps a second run away from the file (see [Storage](#storage)). A resumed run appends to it, so the log continues where it stopped.
+  - Without durable storage, the file is new, named after the time and the process.
+- **A file can be shared on purpose**, for example when every task of an array job writes to one path.
+  - Each event is one complete line, written in a single call under a lock file (`filelock`, as durable storage uses). So lines from different processes never interleave, even on network file systems, where appending isn't atomic.
+  - Each line starts with the time, the host and the process id, so the runs can be told apart.
+- **Each line is flushed as it is written**, so the file is up to date when a job is killed. A run whose last line isn't the report ended without `on_finish`: its process died.
+
+External samplers will be the stress test for both the Storage and Monitor contracts. They report at a coarser granularity, they can't honour every control, and they bring their own output formats.
 
 ## Samplers
 
@@ -1737,7 +1813,7 @@ class SamplerCapabilities:
 - **`check_supports` and `start` are required.** `default_step` and `default_chains` are optional hooks.
 - **`default_step` is for a sampler that only runs its own steps.** `NutpieSampler.default_step` returns `NutpieNUTS()`, which is what lets `pm.sample(sampler="nutpie")` work without naming a step. A sampler that runs PyMC's steps leaves it as it is.
 - **`start` returns at once**, with a `RunHandle` (see [The run handle](#the-run-handle)). A blocking `pymc.sample` waits on it.
-- **The capabilities tell setup, the monitor, the storage and the user what the sampler allows.** For example, setup rejects a custom schedule when `custom_schedule` is false (see [Validation](#validation)), and chooses the default monitor from them.
+- **The capabilities tell setup, the monitor, the storage and the user what the sampler allows.** For example, setup rejects a custom schedule when `custom_schedule` is false (see [Validation](#validation)), and a progress bar learns whether progress comes per draw or per chunk.
 
 ### What every run produces
 
@@ -1745,14 +1821,14 @@ Every sampler, internal or external, produces the same events. The conformance k
 
 For the run:
 
-1. **Start.** Setup calls `storage.begin(spec)` before `start`. The sampler calls `monitor.on_start(spec, capabilities)` before any draw.
+1. **Start.** Setup calls `storage.begin(spec)` before `start`. The sampler calls `monitor.on_start(info)` before any draw.
 2. **Each chain's events**, listed below.
-3. **Finish**, once every chain has finished or stopped: `storage.finalize(report)`, then `monitor.on_finish(status, report)`. Nothing reaches storage or the monitor after it.
+3. **Finish**, once every chain has finished or stopped: `storage.finalize(report)`, then `monitor.on_finish(report)`. Nothing reaches storage or the monitor after it.
 
 For each chain, in this order:
 
 1. **One draw per iteration**, labeled with its phase and whether it is warmup. Draws reach storage in iteration order, in batches (`ChainWriter.write`; see [The common output format](#the-common-output-format)). A phase with `record=False` stores none.
-2. **Progress and warnings:** a progress event per iteration or per chunk (`monitor.on_progress`), and a warning for each stat declared with `warning=True` that fires (`monitor.on_warning`).
+2. **Progress and warnings:** progress events at most every `monitor.progress_interval` seconds (`monitor.on_progress`), and a warning for each stat declared with `warning=True` that fires (`monitor.on_warning`). See [Monitors](#monitors).
 3. **A phase end**, after the phase's last draw and before the next phase's first (`monitor.on_phase_end`).
 4. **The step's final records**, after the last phase end: the output of `step.finalize`, such as SMC's final population.
 
@@ -1816,7 +1892,7 @@ class ChainOutput(Protocol):                     # supplied by the sampler, one 
     def final(self, records: Records) -> None: ...
 ```
 
-- `record` adds the draw to the chain's open batch, unless the phase has `record=False`. It reports progress and warnings to the monitor either way.
+- `record` adds the draw to the chain's open batch, unless the phase has `record=False`. Either way, it updates the summaries of the stats declared with `monitor=`, and reports progress and warnings (see [Monitors](#monitors)).
 - It closes the batch, and sends it on to be postprocessed and written, when the batch is full, when the phase ends, or when `step.structure(state)` changes (see [The common output format](#the-common-output-format)). A checkpoint, a stop and `final` close it too.
 - In `InlineSampler`, it calls the chain's `ChainWriter` and the monitor directly. In a `ProcessSampler` worker, it calls the chain's `ChainWriter` itself when the storage has `worker_writes`, and otherwise sends each batch to the controller. Progress and warnings go to the controller (see [PyMC's samplers in v1](#pymcs-samplers-in-v1)).
 
@@ -1944,7 +2020,7 @@ How `ProcessSampler` works:
 - **Workers run freely**, with no handshake for each draw. Each worker:
   - drives its chain's `run_chain`, and checks its control inbox at every control point without blocking;
   - writes its batches through the chain's own `ChainWriter` when the storage has `worker_writes`, and otherwise sends them to the controller;
-  - sends progress and warnings to the controller.
+  - sends progress, at most every `progress_interval` seconds, and warnings to the controller.
 
   The current `write_next` / `writing_done` handshake only exists because the shared buffer is reused.
 - **A controller thread** in the calling process:
@@ -1966,7 +2042,7 @@ class RunHandle:
                     "finished", "cancelled", "failed"]
     capabilities: SamplerCapabilities
 
-    def progress(self) -> Progress: ...
+    def progress(self) -> Mapping[int, ProgressEvent]: ...   # each chain's latest
     def pause(self) -> None: ...
     def resume(self) -> None: ...
     def stop(self) -> None: ...          # graceful: consistent point, draws kept, states saved → resumable
@@ -2305,6 +2381,7 @@ This is why `SamplerCapabilities.progress` has a `"per_chunk"` value, and why st
 - Initialization of a compound step: whether a stage such as Pathfinder may cover only the continuous blocks, holding the others at the root's values, or must raise. Today's ADVI and MAP inits only run when NUTS samples every variable.
 - Extending a finished run (more draws) as opposed to resuming a stopped one.
 - Bitwise reproducibility across shard counts (allgather-then-reduce versus allreduce of partial results).
+- How a step whose length isn't known in advance, such as SMC, shows how far along it is. Today's SMC progress bar uses beta.
 - Mixing chain and population steps in one compound (shelved).
 
 ### Naming: `Step` and `Sampler` (open for discussion)
