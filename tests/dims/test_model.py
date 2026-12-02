@@ -14,6 +14,7 @@
 import numpy as np
 import pytest
 
+from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.type import XTensorConstant, XTensorSharedVariable, XTensorType
 from xarray import DataArray
 
@@ -313,3 +314,33 @@ def test_model_table_xtensor_without_registered_dims():
     det =  f(beta)       [5]
 """
     assert [s.rstrip() for s in text.splitlines()] == expected.splitlines()
+
+
+@pytest.mark.parametrize(
+    "initval",
+    [
+        "numpy",
+        "dataarray",
+        "dataarray_transposed",
+        "xtensor",
+    ],
+)
+def test_initval_with_dims(initval):
+    coords = {"group": range(3), "item": range(2)}
+    value = np.array([[0.1, 0.2], [0.3, 0.4], [0.5, 0.6]])
+    initvals = {
+        "numpy": value,
+        "dataarray": DataArray(value, dims=("group", "item")),
+        "dataarray_transposed": DataArray(value.T, dims=("item", "group")),
+        "xtensor": as_xtensor(value, dims=("group", "item")),
+    }[initval]
+    with pm.Model(coords=coords) as m:
+        # Transformed and untransformed variables
+        p = pmd.Beta("p", alpha=2.0, beta=2.0, dims=("group", "item"))
+        z = pmd.Normal("z", dims=("group", "item"))
+
+    m.set_initval(p, initvals)
+    m.set_initval(z, initvals)
+    ip = m.initial_point()
+    np.testing.assert_allclose(ip["p_logodds__"], np.log(value / (1 - value)))
+    np.testing.assert_allclose(ip["z"], value)
