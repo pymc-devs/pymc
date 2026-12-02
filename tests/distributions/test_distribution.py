@@ -83,6 +83,59 @@ class TestBugfixes:
             x = pm.DiracDelta("x", 1, size=10)
         npt.assert_almost_equal(m.compile_logp()({"x": np.ones(10)}), 0 * 10)
 
+    @pytest.mark.parametrize(
+        "dist_cls,args",
+        [
+            (pm.HalfNormal, (5, None, 7)),
+            (pm.Beta, (2, 2, None, None, None, 7)),
+            (pm.Cauchy, (0, 1, 7)),
+            (pm.HalfCauchy, (1, 7)),
+            (pm.InverseGamma, (2, 2, None, None, 7)),
+            (
+                pm.Interpolated,
+                (np.array([0, 1, 2]), np.array([0.5, 0.5, 0.5]), 7),
+            ),
+            (pm.Binomial, (10, 0.5, None, 7)),
+            (pm.BetaBinomial, (2, 2, 10, 7)),
+            (pm.Bernoulli, (0.5, None, 7)),
+            (pm.DiscreteWeibull, (0.5, 1.5, 7)),
+            (pm.DiscreteUniform, (0, 10, 7)),
+            (pm.DiracDelta, (1.0, 7)),
+            (pm.DirichletMultinomial, (10, [1, 1, 1], 7)),
+            (
+                pm.MatrixNormal,
+                (np.zeros((2, 2)), np.eye(2), None, np.eye(2), None, 7),
+            ),
+            (
+                pm.KroneckerNormal,
+                (
+                    [0, 0, 0, 0],
+                    [[[1, 0], [0, 1]], [[1, 0], [0, 1]]],
+                    None,
+                    None,
+                    0.0,
+                    7,
+                ),
+            ),
+            (
+                pm.CAR,
+                (
+                    [0, 0, 0],
+                    np.array([[0, 1, 0], [1, 0, 1], [0, 1, 0]]),
+                    0.5,
+                    1.0,
+                    7,
+                ),
+            ),
+            (pm.StickBreakingWeights, (1.0, 5, 7)),
+        ],
+    )
+    def test_issue_8673(self, dist_cls, args):
+        # Extra positional arguments to .dist() used to be silently ignored
+        # https://github.com/pymc-devs/pymc/issues/8673
+        with pytest.raises(TypeError):
+            dist_cls.dist(*args)
+
 
 def test_all_distributions_have_support_points():
     import pymc.distributions as dist_module
