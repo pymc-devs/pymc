@@ -1076,6 +1076,44 @@ class TestSetUpdateCoords:
         with pytest.raises(ShapeError, match=msg):
             pmodel.set_data("y", np.arange(10))
 
+    @pytest.mark.parametrize(
+        "dims, new_shape",
+        [
+            (("dim1", None), (2, 5)),
+            ((None, "dim1"), (4, 3)),
+        ],
+    )
+    def test_set_data_with_partly_unnamed_dims(self, dims, new_shape):
+        with pm.Model() as pmodel:
+            data = pm.Data("d", np.zeros((2, 3)), dims=dims)
+            new_same_shape = np.ones((2, 3))
+            pmodel.set_data("d", new_same_shape)
+            np.testing.assert_array_equal(data.get_value(), new_same_shape)
+
+            resized = np.full(new_shape, 2.0)
+            pmodel.set_data("d", resized)
+            np.testing.assert_array_equal(data.get_value(), resized)
+            for axis, dname in enumerate(dims):
+                if dname is not None:
+                    assert pmodel.dim_lengths[dname].eval() == new_shape[axis]
+
+    def test_set_data_partly_unnamed_dims_with_coords(self):
+        with pm.Model(coords={"dim1": ["a", "b"]}) as pmodel:
+            data = pm.Data("d", np.zeros((2, 3)), dims=("dim1", None))
+            pmodel.set_data("d", np.ones((2, 3)))
+            assert pmodel.coords["dim1"] == ("a", "b")
+
+            pmodel.set_data("d", np.full((2, 5), 2.0))
+            assert data.get_value().shape == (2, 5)
+            assert pmodel.coords["dim1"] == ("a", "b")
+
+            with pytest.raises(ValueError, match="already had 2 coord values"):
+                pmodel.set_data("d", np.zeros((3, 5)))
+
+            pmodel.set_data("d", np.full((3, 4), 3.0), coords={"dim1": ["a", "b", "c"]})
+            assert data.get_value().shape == (3, 4)
+            assert pmodel.coords["dim1"] == ("a", "b", "c")
+
 
 @pytest.mark.parametrize("jacobian", [True, False])
 def test_model_logp(jacobian):

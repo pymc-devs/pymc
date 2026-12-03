@@ -1026,6 +1026,8 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
             )
 
         for d, dname in enumerate(dims):
+            if dname is None:
+                continue
             length_tensor = self.dim_lengths[dname]
             old_length = length_tensor.eval()
             new_length = values.shape[d]
