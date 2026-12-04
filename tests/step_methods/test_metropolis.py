@@ -152,6 +152,27 @@ class TestMetropolis:
                 assert not step.elemwise_update
 
 
+@pytest.mark.parametrize("step_method, chains", [(DEMetropolis, 5), (DEMetropolisZ, 1)])
+def test_de_metropolis_variable_subset(step_method, chains):
+    with pm.Model():
+        x = pm.HalfNormal("x", shape=3)
+        pm.Normal("y")
+        trace = pm.sample(
+            draws=6,
+            tune=2,
+            step=step_method([x]),
+            chains=chains,
+            cores=1,
+            progressbar=False,
+            compute_convergence_checks=False,
+            random_seed=SEED,
+        )
+
+    assert trace.posterior["x"].shape == (chains, 6, 3)
+    assert trace.posterior["y"].shape == (chains, 6)
+    np.testing.assert_allclose(trace.sample_stats["lambda"], 2.38 / np.sqrt(2 * 3))
+
+
 class TestDEMetropolis:
     def test_demcmc_tune_parameter(self):
         """Tests that validity of the tune setting is checked"""

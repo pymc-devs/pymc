@@ -934,13 +934,13 @@ class DEMetropolis(PopulationArrayStepShared):
         model = pm.modelcontext(model)
         if initial_point is None:
             initial_point = model.initial_point()
-        initial_values_size = sum(initial_point[n.name].size for n in model.value_vars)
 
         if vars is None:
             vars = model.continuous_value_vars
         else:
             vars = get_value_vars_from_user_vars(vars, model)
 
+        initial_values_size = sum(initial_point[v.name].size for v in vars)
         if S is None:
             S = np.ones(initial_values_size)
 
@@ -987,8 +987,14 @@ class DEMetropolis(PopulationArrayStepShared):
         if self.other_chains is None:  # pragma: no cover
             raise RuntimeError("Population sampler has not been linked to the other chains")
         ir1, ir2 = self.rng.choice(self.other_chains, 2, replace=False)
-        r1 = DictToArrayBijection.map(self.population[ir1])  # type: ignore[index]
-        r2 = DictToArrayBijection.map(self.population[ir2])  # type: ignore[index]
+        point1 = self.population[ir1]  # type: ignore[index]
+        point2 = self.population[ir2]  # type: ignore[index]
+        if self.shared:
+            # Use the same variable order as ArrayStepShared.step.
+            point1 = {name: point1[name] for name in self.var_names}
+            point2 = {name: point2[name] for name in self.var_names}
+        r1 = DictToArrayBijection.map(point1)
+        r2 = DictToArrayBijection.map(point2)
         # propose a jump
         q = floatX(q0d + self.lamb * (r1.data - r2.data) + epsilon)
 
@@ -1104,13 +1110,13 @@ class DEMetropolisZ(ArrayStepShared):
         model = pm.modelcontext(model)
         if initial_point is None:
             initial_point = model.initial_point()
-        initial_values_size = sum(initial_point[n.name].size for n in model.value_vars)
 
         if vars is None:
             vars = model.continuous_value_vars
         else:
             vars = get_value_vars_from_user_vars(vars, model)
 
+        initial_values_size = sum(initial_point[v.name].size for v in vars)
         if S is None:
             S = np.ones(initial_values_size)
 
