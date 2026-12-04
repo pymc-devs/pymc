@@ -27,6 +27,8 @@ from pytensor.graph.replace import graph_replace
 from pytensor.graph.rewriting.db import RewriteDatabaseQuery, SequenceDB
 from pytensor.graph.traversal import ancestors, walk
 from pytensor.tensor.variable import TensorVariable
+from pytensor.xtensor import as_xtensor
+from pytensor.xtensor.type import XTensorType
 
 from pymc.logprob.transforms import Transform
 from pymc.pytensorf import (
@@ -316,7 +318,13 @@ def make_initial_point_expression(
                 raise ValueError(
                     f"Initial value of {original_variable} depends on other random variables. This is not supported anymore."
                 )
-            value = pt.as_tensor(strategy, variable.dtype).astype(variable.dtype)
+            if isinstance(variable.type, XTensorType):
+                # Values with dims (DataArray or XTensorVariable) are matched by dim name,
+                # anything else is assumed to follow the dims order of the variable
+                value = as_xtensor(strategy, dims=getattr(strategy, "dims", variable.dims))
+                value = value.transpose(*variable.dims).astype(variable.dtype)
+            else:
+                value = pt.as_tensor(strategy, variable.dtype).astype(variable.dtype)
 
         transform = rvs_to_transforms.get(original_variable, None)
 
