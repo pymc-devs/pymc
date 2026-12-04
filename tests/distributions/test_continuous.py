@@ -1040,6 +1040,26 @@ class TestMatchesScipy:
         values = np.array([-2.0, -1.0, 0.0, 2.0, 3.0])
         np.testing.assert_allclose(fn(values), st.truncnorm.logcdf(values, -1, 2))
 
+    @pytest.mark.parametrize("bound", ["lower", "upper"])
+    def test_truncated_normal_partly_infinite_bounds_dlogp(self, bound):
+        # Array bounds where only some entries are finite still go through
+        # normal_lcdf / normal_lccdf at the infinite ones, which must not give a nan gradient
+        obs = np.array([0.5, 2.0])
+        bounds = np.array([-1.0, -np.inf]) if bound == "lower" else np.array([1.0, np.inf])
+        with pm.Model() as m:
+            mu = pm.Normal("mu")
+            pm.TruncatedNormal("y", mu=mu, sigma=1, observed=obs, **{bound: bounds})
+        mu_val = 0.0
+        # d/dmu of the Normal(0, 1) prior and the two observations
+        expected = -mu_val + (obs - mu_val).sum()
+        if bound == "lower":
+            # d/dmu of -log(1 - Phi(-1 - mu)) is -pdf(-1 - mu) / sf(-1 - mu)
+            expected -= st.norm.pdf(-1 - mu_val) / st.norm.sf(-1 - mu_val)
+        else:
+            # d/dmu of -log(Phi(1 - mu)) is pdf(1 - mu) / cdf(1 - mu)
+            expected += st.norm.pdf(1 - mu_val) / st.norm.cdf(1 - mu_val)
+        np.testing.assert_allclose(m.compile_dlogp()({"mu": mu_val}), [expected])
+
     def test_truncated_normal(self):
         def scipy_logp(value, mu, sigma, lower, upper):
             return st.truncnorm.logpdf(
