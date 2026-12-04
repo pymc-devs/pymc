@@ -150,6 +150,7 @@ The milestones are ordered by dependency, and each one leaves `main` releasable.
 | **M5** Plugins and external samplers | The entry-point registry with its security rules; adapters for nutpie, numpyro and blackjax, each providing its library's `Sampler`, which runs the whole loop, warmup included; `nuts_sampler=` deprecated in favour of `sampler=`; sampler conformance checks. | M3, M4 | The deprecated `nuts_sampler="nutpie"` and `sampler="nutpie"` produce the same run. The three adapters pass the kit. |
 | **M6** Population tier and SMC | `Comm` (inline and process), consistent cuts, ChEES, and DEMetropolis moved off `PopulationStepper`. `SMCSampler` on `ProcessSampler`'s worker pool, with `sample_smc` as a wrapper. | M4 | `sample_smc` results match legacy, and an SMC run resumed after `stop()` matches an uninterrupted one. DEMetropolis matches the target where legacy is biased, such as the variance of `Normal(0, 1)` with 3 chains (see [What PyMC does today](#what-pymc-does-today)). Runs with 1, 2 and 3 shards agree. |
 | **M7** API version bump | Consolidate the classes and API, and bump `API_VERSION = 1`. | All previous | Have internal agreement on the API. |
+| **M8** Plugin documentation and pymc-bart | A guide for developers who want their library to work with PyMC: when to provide a `Step` and when a `Sampler`, the contracts each must meet, entry points, checkpoint codecs, dispatching on `API_VERSION`, and running the conformance kit in their own CI. pymc-bart ported to the plugin interface, together with its maintainers, as the first external `Step`. | M5 for the port; M7 for the guide | The guide documents `API_VERSION = 1`, and its examples run in PyMC's CI. pymc-bart samples through the new stack with no BART-specific code in PyMC, passes the kit, matches the current pymc-bart's results, and its runs can be stopped and resumed. |
 | *Not included, but made possible for the future* | A thread-based sampler (free-threaded Python); loops lowered to JAX or numba; blackjax's kernels as `Step`s; one SMC run split across workers; mixing chain and population steps in one compound; steps that change the model during a run; automatic, model-tuned step assignment. | — | — |
 
 **If M2 is left out**, NUTS and HMC keep their adaptation inside `QuadPotential*` and run through `LegacyStep`. `LegacyStep` maps the end of the warmup phase to today's `stop_tuning()`. The `init=` strings keep going through today's `init_nuts`. Everything else still works, because M3–M6 don't depend on M2. What waits for M2 is composable adaptation for HMC: custom schedules and adapters, and `InitStrategy` objects passed to `init=`.
@@ -174,6 +175,15 @@ Then **M4** builds support for the more sophisticated `Sampler` loops: concurren
 **M5** wraps the external samplers and defines the way that external libraries register their sampler into `pymc`. We can coordinate with `nutpie` and maybe `blackjax` about how they can register their entry points, but in practice, at the end of the phase, the external samplers should be made available to `sample` through a simpler interface.
 
 **M6** ties the last piece of MCMC with population samplers and a cross chain communication protocol. So SMC should become integrated into `sampling` at the end of this milestone.
+
+**M8** opens the door for other libraries. Up to M5, every adapter is a whole-loop `Sampler` that we write ourselves or in close coordination (nutpie, numpyro, blackjax), so the contracts are only explained in this roadmap and in the code. M8 writes the guide that a library author reads instead: whether to provide a `Step` or a `Sampler`, what each one must do, and how to test it with the conformance kit. The guide documents `API_VERSION = 1`, so it waits for M7. Otherwise we would be documenting contracts that are still moving.
+
+The pymc-bart port is the first external `Step`, and the first real test of the guide. It doesn't have to wait for M7: it can start once M5 lands, so what we learn from it reaches M7's consolidation. It exercises things the v1 adapters don't:
+
+- **Automatic assignment of a plugin's step.** Today, BART variables get their step without the user passing `step=`. So `assign_steps` must also consider steps that a plugin registers.
+- **State that isn't a fixed-size vector.** BART's state is its trees. Today they're kept in a `multiprocessing.Manager` list on the BART op (`all_trees`), so the worker processes can share them. In the new design they belong in the step's state and its outputs, so they reach storage, survive a resume and need no manager process.
+- **A model that reads the sampler's output.** Posterior predictive sampling of a BART variable reads the trees from the op (`BARTRV.rng_fn`). So the port has to decide how `sample_posterior_predictive` finds them in the result instead.
+- **A plugin's block inside a compound step.** BART's step usually runs next to NUTS, which samples the model's other variables.
 
 ## What we gain
 
@@ -2521,7 +2531,7 @@ This design doesn't prevent a future sampler that **lowers the loop to JAX or nu
 
 | Sampler | Used for | How it drives the loop |
 |---|---|---|
-| `InlineSampler` | one core or one chain, debugging, Pyodide | In the calling thread: one `run_chain` generator per chain, advanced round-robin. It can be driven synchronously, from an asyncio task (yielding to the event loop between chunks), or one iteration at a time. Its `ChainRecorder`s call each chain's `ChainWriter` and the monitor directly. |
+| `InlineSampler` | one core or one chain, debugging, Pyodide | In the calling thread: one `run_chain` generator per chain, advanced round-robin. It never runs by itself: whoever waits for the result drives it (see below). Its `ChainRecorder`s call each chain's `ChainWriter` and the monitor directly. |
 | `ProcessSampler` | the default when `cores > 1` and `chains > 1` | One worker process per running chain, or per shard of a group, up to `cores` at a time; further chains wait their turn. Each worker drives its chain's generator. |
 | `SMCSampler` | SMC, and `sample_smc` | Its own loop of stages, `run_smc_chain`, one per chain, inline or on `ProcessSampler`'s worker processes (see [SMC](#smc)). |
 
@@ -2538,6 +2548,22 @@ def default_step_sampler(cores: int | None, chains: int | None) -> StepSampler:
 - **`cores` is a limit, so a single chain honours any value.** `pm.sample(chains=1, cores=4)` runs inline, as it does today. `InlineSampler` raises for `cores > 1` only when more than one chain runs.
 - **`ProcessSampler.default_chains` also counts its own setting**: `max(2, cores or self.cores or min(4, CPUs))`. So `sampler=ProcessSampler(cores=6)` runs six chains, as `cores=6` does.
 - **A step can choose differently** by overriding `default_sampler(cores, chains)`. Every step in v1 uses this choice.
+
+How `InlineSampler` runs:
+
+- **It never starts a run by itself.** It has no thread or process to run in. So `start` only prepares the chains and returns the handle, with the status `"pending"`, and the run advances only while something drives it:
+  - **`result()` drives it synchronously**, in the calling thread, until the run is done. So `pymc.sample`, which is `start_sampling(...).result()`, runs inline as it does today.
+  - **`wait_async()` drives it as an asyncio task** on the running event loop. The task yields to the loop between chunks of iterations, at control points, so other code on the loop keeps running while it samples. The handle creates the task the first time `wait_async()` is called and keeps it, so cancelling the code that awaits doesn't end the run, as with every sampler.
+  - Tests and the conformance kit can also advance it one iteration at a time.
+- **Why it can't schedule itself.** If `start_sampling` started a task whenever an event loop is running, `pymc.sample` would hang in Jupyter and in Pyodide, where a loop always runs. `result()` would block the loop's thread, waiting for a task that only that thread can run.
+- **`result()` while a task drives the run** waits for the task when it is called from another thread. From the loop's own thread it raises instead of hanging, because the task can't advance while `result()` blocks it.
+- **`wait_async()` awaits the task directly.** It doesn't wrap the handle's `concurrent.futures.Future` as for other samplers, because no other thread is involved.
+- **The controls are flags read at control points**, as with every sampler. While `result()` drives the run, they come from monitors or from other threads. While a task drives it, they come from any code on the loop, such as a dashboard's task or a widget's callback. So in Pyodide, which has no other threads, `sample_async` is how the controls stay reachable during a run.
+- **Ctrl+C.** While `result()` drives the run in the main thread, it installs a SIGINT handler for the duration of the run, and restores the previous one afterwards.
+  - The first Ctrl+C calls `stop()`, which takes effect at the next control point, so every chain saves a checkpoint.
+  - The second raises `KeyboardInterrupt` at once, which acts as `cancel()`.
+  - Without the handler, the `KeyboardInterrupt` would be raised inside a chain's transition and end that chain's generator, so the chain couldn't reach a control point to save its checkpoint.
+- **`SMCSampler` follows the same rules** when it runs its chains inline.
 
 How `ProcessSampler` works:
 
@@ -2559,7 +2585,7 @@ How `ProcessSampler` works:
 
 ### The run handle
 
-`Sampler.start` returns a `RunHandle` at once, while the run goes on in the background. It is the user's view of the run: its status, its progress, the controls, and its result. `pymc.sample` is `start_sampling(...).result()`, so most users never see the handle.
+`Sampler.start` returns a `RunHandle` at once. A sampler with worker processes, threads or a device of its own runs in the background from then on. One that runs its chains in the calling thread, such as `InlineSampler`, runs while `result()` or `wait_async()` drives it (see [How `InlineSampler` runs](#pymcs-samplers-in-v1)). The handle is the user's view of the run: its status, its progress, the controls, and its result. `pymc.sample` is `start_sampling(...).result()`, so most users never see the handle.
 
 ```python
 class RunHandle:
@@ -2589,7 +2615,7 @@ class RunHandle:
 
 **The status.**
 
-- `"pending"`: `start` has returned, and the chains haven't started yet, for example while worker processes start.
+- `"pending"`: `start` has returned, and the chains haven't started yet, for example while worker processes start, or, for an inline run, until `result()` or `wait_async()` drives it.
 - `"running"` and `"paused"`, back and forth through `pause` and `resume`.
 - `"stopping"`: `stop` was called, and the chains are saving their checkpoints.
 - **The final statuses**, the same as the run report's: `"finished"` when every chain has ended its schedule, `"stopped"`, `"cancelled"`, and `"failed"` when a chain, the sampler or the storage raised.
@@ -2619,7 +2645,7 @@ class RunHandle:
 
 **`wait_async()`** is `result()` for asyncio code. `idata = await handle.wait_async()` waits without blocking the event loop, so a Jupyter cell, a web server or a GUI stays responsive during the run.
 
-- The handle holds a `concurrent.futures.Future` that is completed when the run is done. `wait_async` wraps it with `asyncio.wrap_future`, so it can be awaited from any running event loop, Jupyter's included.
+- The handle holds a `concurrent.futures.Future` that is completed when the run is done. `wait_async` wraps it with `asyncio.wrap_future`, so it can be awaited from any running event loop, Jupyter's included. For an inline run, it awaits the task that drives the run instead (see [How `InlineSampler` runs](#pymcs-samplers-in-v1)).
 - Cancelling the task that awaits doesn't end the run. `stop` and `cancel` do.
 - `sample_async(...)` is `await start_sampling(...).wait_async()`.
 
@@ -2636,7 +2662,9 @@ Without it, an exception raised between `start_sampling` and `result` would leav
 **Threads and Pyodide.**
 
 - The handle is synchronous and thread-safe: any thread can call it.
-- **Pyodide** has neither threads nor processes. `InlineSampler` runs as an asyncio task on the browser's event loop and yields between chunks. There, `sample_async` is the entry point, because a blocking `sample` can't yield to the browser.
+- **Pyodide** has neither threads nor processes, so its runs are inline.
+  - `pymc.sample` still works: `result()` drives the run to the end, without yielding to the browser.
+  - `sample_async` drives it as an asyncio task on the browser's event loop, which yields between chunks. So the page or the notebook keeps running, and the controls stay reachable.
 
 ## Cross-chain communication
 
@@ -2934,7 +2962,7 @@ An external library implements the same contracts as PyMC does: `Step` for one t
 
 | | Implements | Holds | Runs in | Examples |
 |---|---|---|---|---|
-| **Step** | `Step`, plus its `State` and `Bundle` | the algorithm's settings | any step sampler: PyMC's, or the library's own | none in v1; later, blackjax's kernels |
+| **Step** | `Step`, plus its `State` and `Bundle` | the algorithm's settings | any step sampler: PyMC's, or the library's own | pymc-bart's tree sampler (M8); later, blackjax's kernels |
 | **Sampler** | `Sampler`, with its own `RunSpec` and checkpoint format if it runs its own loop | the loop's settings: workers, threads, devices; also the algorithm's, if it runs its own loop | the library's own runtime | `NutpieSampler`, `BlackjaxSampler`, numpyro's `MCMC` |
 
 - **nutpie runs its whole loop in Rust, so it provides only a `Sampler`.**
