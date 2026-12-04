@@ -38,6 +38,7 @@ import pytensor.gradient as tg
 
 from pytensor.compile.mode import get_mode
 from pytensor.graph.basic import Variable
+from pytensor.graph.null_type import NullType
 from pytensor.link.jax.linker import JAXLinker
 from pytensor.link.numba.linker import NumbaLinker
 from rich.theme import Theme
@@ -318,31 +319,45 @@ def assign_step_methods(
                     )
             assigned_vars = assigned_vars.union(set(step.vars))
 
-    # Use competence classmethods to select step methods for remaining
-    # variables
-    methods_list: list[type[BlockedStep]] = list(methods or STEP_METHODS)
-    selected_steps: dict[type[BlockedStep], list] = {}
-    model_logp = model.logp()
-
-    for var in model.value_vars:
-        if var not in assigned_vars:
-            # determine if a gradient can be computed
-            has_gradient = getattr(var, "dtype") not in discrete_types
-            if has_gradient:
-                try:
-                    tg.grad(model_logp, var)  # type: ignore[arg-type]
-                except (NotImplementedError, tg.NullTypeGradError):
-                    has_gradient = False
-
-            # select the best method
-            rv_var = model.values_to_rvs[var]
-            selected = max(
-                methods_list,
-                key=lambda method, var=rv_var, has_gradient=has_gradient: method._competence(  # type: ignore[misc]
-                    var, has_gradient
-                ),
+    vars_to_assign = [var for var in model.value_vars if var not in assigned_vars]
+    vars_with_gradients: set[Variable] = set()
+    if cont_vars_to_assign := [
+        var for var in vars_to_assign if getattr(var, "dtype") not in discrete_types
+    ]:
+        model_logp: Variable = model.logp()  # type: ignore[assignment]
+        try:
+            grads: list[Variable] = tg.grad(  # type: ignore[assignment]
+                model_logp, cont_vars_to_assign, null_gradients="return"
             )
-            selected_steps.setdefault(selected, []).append(var)
+        except (NotImplementedError, tg.NullTypeGradError):
+            # A missing pullback can abort the batch before gradients are returned.
+            # Probe variables separately to recover those with gradients.
+            for var in cont_vars_to_assign:
+                try:
+                    tg.grad(model_logp, var)
+                except (NotImplementedError, tg.NullTypeGradError):
+                    continue
+                vars_with_gradients.add(var)
+        else:
+            vars_with_gradients = {
+                var
+                for var, grad in zip(cont_vars_to_assign, grads, strict=True)
+                if not isinstance(grad.type, NullType)
+            }
+
+    # Use competence classmethods to select step methods for remaining variables.
+    methods_list: list[type[BlockedStep]] = list(methods or STEP_METHODS)
+    selected_steps: dict[type[BlockedStep], list[Variable]] = {}
+    for var in vars_to_assign:
+        rv_var = model.values_to_rvs[var]
+        has_gradient = var in vars_with_gradients
+        selected = max(
+            methods_list,
+            key=lambda method, var=rv_var, has_gradient=has_gradient: method._competence(  # type: ignore[misc]
+                var, has_gradient
+            ),
+        )
+        selected_steps.setdefault(selected, []).append(var)
 
     return provided_steps, selected_steps
 
