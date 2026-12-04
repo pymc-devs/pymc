@@ -938,6 +938,18 @@ class TestSetUpdateCoords:
         with pytensor.config.change_flags(cxx=""):
             assert a.eval().shape == (3,)
 
+    def test_set_dim_unwraps_xarray_coord_values(self):
+        with pm.Model(coords={"mdim": ["A", "B"]}) as pmodel:
+            pm.Normal("a", dims="mdim")
+
+        pmodel.set_dim("mdim", 3, coord_values=xr.DataArray(["A", "B", "C"], dims="mdim"))
+        coord = pmodel.coords["mdim"]
+        assert coord == ("A", "B", "C")
+        assert not any(isinstance(v, xr.DataArray) for v in coord)
+
+        prior = pm.sample_prior_predictive(draws=2, model=pmodel, random_seed=1).prior
+        assert list(prior.coords["mdim"].values) == ["A", "B", "C"]
+
     def test_resize_from_set_data_and_set_dim(self):
         with pm.Model(coords={"group": ["A", "B"]}) as m:
             x = pm.Data("x", [0], dims="feature")
