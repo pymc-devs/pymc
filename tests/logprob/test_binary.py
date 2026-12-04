@@ -23,18 +23,22 @@ from pymc import logp
 from pymc.logprob import conditional_logp
 from pymc.testing import assert_no_rvs
 
+pytestmark = pytest.mark.filterwarnings("error")
+
 
 @pytest.mark.parametrize(
-    "comparison_op, exp_logp_true, exp_logp_false, inputs",
+    "comparison_op, exp_logp_true, exp_logp_false, rv_on_left",
     [
-        ((pt.lt, pt.le), "logcdf", "logsf", (pt.random.normal(0, 1), 0.5)),
-        ((pt.gt, pt.ge), "logsf", "logcdf", (pt.random.normal(0, 1), 0.5)),
-        ((pt.lt, pt.le), "logsf", "logcdf", (0.5, pt.random.normal(0, 1))),
-        ((pt.gt, pt.ge), "logcdf", "logsf", (0.5, pt.random.normal(0, 1))),
+        ((pt.lt, pt.le), "logcdf", "logsf", True),
+        ((pt.gt, pt.ge), "logsf", "logcdf", True),
+        ((pt.lt, pt.le), "logsf", "logcdf", False),
+        ((pt.gt, pt.ge), "logcdf", "logsf", False),
     ],
 )
-def test_continuous_rv_comparison_bitwise(comparison_op, exp_logp_true, exp_logp_false, inputs):
+def test_continuous_rv_comparison_bitwise(comparison_op, exp_logp_true, exp_logp_false, rv_on_left):
     for op in comparison_op:
+        _, rv = pt.random.normal(0, 1, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
+        inputs = (rv, 0.5) if rv_on_left else (0.5, rv)
         comp_x_rv = op(*inputs)
 
         comp_x_vv = comp_x_rv.clone()
@@ -61,44 +65,41 @@ def test_continuous_rv_comparison_bitwise(comparison_op, exp_logp_true, exp_logp
 
 
 @pytest.mark.parametrize(
-    "comparison_op, exp_logp_true, exp_logp_false, inputs",
+    "comparison_op, exp_logp_true, exp_logp_false, rv_on_left",
     [
         (
             pt.lt,
             lambda x: st.poisson(2).logcdf(x - 1),
             lambda x: np.logaddexp(st.poisson(2).logsf(x), st.poisson(2).logpmf(x)),
-            (pt.random.poisson(2), 3),
+            True,
         ),
         (
             pt.ge,
             lambda x: np.logaddexp(st.poisson(2).logsf(x), st.poisson(2).logpmf(x)),
             lambda x: st.poisson(2).logcdf(x - 1),
-            (pt.random.poisson(2), 3),
+            True,
         ),
-        (pt.gt, st.poisson(2).logsf, st.poisson(2).logcdf, (pt.random.poisson(2), 3)),
-        (pt.le, st.poisson(2).logcdf, st.poisson(2).logsf, (pt.random.poisson(2), 3)),
-        (
-            pt.lt,
-            st.poisson(2).logsf,
-            st.poisson(2).logcdf,
-            (3, pt.random.poisson(2)),
-        ),
-        (pt.ge, st.poisson(2).logcdf, st.poisson(2).logsf, (3, pt.random.poisson(2))),
+        (pt.gt, st.poisson(2).logsf, st.poisson(2).logcdf, True),
+        (pt.le, st.poisson(2).logcdf, st.poisson(2).logsf, True),
+        (pt.lt, st.poisson(2).logsf, st.poisson(2).logcdf, False),
+        (pt.ge, st.poisson(2).logcdf, st.poisson(2).logsf, False),
         (
             pt.gt,
             lambda x: st.poisson(2).logcdf(x - 1),
             lambda x: np.logaddexp(st.poisson(2).logsf(x), st.poisson(2).logpmf(x)),
-            (3, pt.random.poisson(2)),
+            False,
         ),
         (
             pt.le,
             lambda x: np.logaddexp(st.poisson(2).logsf(x), st.poisson(2).logpmf(x)),
             lambda x: st.poisson(2).logcdf(x - 1),
-            (3, pt.random.poisson(2)),
+            False,
         ),
     ],
 )
-def test_discrete_rv_comparison_bitwise(inputs, comparison_op, exp_logp_true, exp_logp_false):
+def test_discrete_rv_comparison_bitwise(comparison_op, exp_logp_true, exp_logp_false, rv_on_left):
+    _, rv = pt.random.poisson(2, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
+    inputs = (rv, 3) if rv_on_left else (3, rv)
     cens_x_rv = comparison_op(*inputs)
 
     cens_x_vv = cens_x_rv.clone()
@@ -124,14 +125,15 @@ def test_discrete_rv_comparison_bitwise(inputs, comparison_op, exp_logp_true, ex
 
 
 def test_potentially_measurable_operand():
-    x_rv = pt.random.normal(2)
-    z_rv = pt.random.normal(x_rv)
+    _, x_rv = pt.random.normal(2, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
+    _, z_rv = pt.random.normal(x_rv, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     y_rv = pt.lt(x_rv, z_rv)
 
     y_vv = y_rv.clone()
     z_vv = z_rv.clone()
 
-    logprob = conditional_logp({z_rv: z_vv, y_rv: y_vv})[y_vv]
+    with pytest.warns(UserWarning, match="Random variables detected in the logp graph"):
+        logprob = conditional_logp({z_rv: z_vv, y_rv: y_vv})[y_vv]
     assert_no_rvs(logprob)
 
     fn = function([z_vv, y_vv], logprob)
@@ -150,7 +152,9 @@ def test_potentially_measurable_operand():
 
 
 def test_comparison_invalid_broadcast():
-    x_rv = pt.random.normal(0.5, 1, size=(3,))
+    _, x_rv = pt.random.normal(
+        0.5, 1, size=(3,), rng=pt.random.shared_rng(seed=None), return_next_rng=True
+    )
 
     const = np.array([[0.1], [0.2], [-0.1]])
     y_rv_invalid = pt.gt(x_rv, const)
