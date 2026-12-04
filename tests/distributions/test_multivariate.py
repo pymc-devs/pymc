@@ -1036,6 +1036,13 @@ class TestLKJCholeskyCov:
             ):
                 x = pm.LKJCholeskyCov("x", n=3, eta=1, sd_dist=sd_dist)
 
+    @pytest.mark.parametrize("n", [0, 1])
+    def test_constant_n_below_two_raises(self, n):
+        with pytest.raises(ValueError, match="n must be greater than 1"):
+            pm.LKJCholeskyCov.dist(n=n, eta=1, sd_dist=pm.Exponential.dist(1))
+        with pytest.raises(ValueError, match="n must be greater than 1"):
+            pm.LKJCorr.dist(n=n, eta=1)
+
     def test_no_warning_logp(self):
         # Check that calling logp of a model with LKJCholeskyCov does not issue any warnings
         # due to the RandomVariable in the graph

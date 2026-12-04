@@ -1202,6 +1202,20 @@ class _LKJCholeskyCovRV(SymbolicRandomVariable):
         return {node.inputs[0]: node.outputs[0]}
 
 
+def _check_lkj_n(n):
+    """Reject a constant ``n < 2``, which the LKJ distributions do not support.
+
+    Without this, the graph builds and only fails with an ``IndexError`` once sampled.
+    A symbolic ``n`` is left unchecked.
+    """
+    try:
+        n_value = int(get_underlying_scalar_constant_value(n))
+    except NotScalarConstantError:
+        return
+    if n_value < 2:
+        raise ValueError(f"n must be greater than 1, got {n_value}")
+
+
 class _LKJCholeskyCov(Distribution):
     r"""Underlying class for covariance matrix with LKJ distributed correlations.
 
@@ -1222,6 +1236,7 @@ class _LKJCholeskyCov(Distribution):
             raise TypeError("sd_dist must be a scalar or vector distribution variable")
 
         check_dist_not_registered(sd_dist)
+        _check_lkj_n(n)
         return super().dist([n, eta, sd_dist], **kwargs)
 
 
@@ -1610,6 +1625,7 @@ class LKJCorr(BoundedContinuous):
     @classmethod
     def dist(cls, n, eta, **kwargs):
         n = pt.as_tensor_variable(n).astype(int)
+        _check_lkj_n(n)
         eta = pt.as_tensor_variable(eta)
         return super().dist([n, eta], **kwargs)
 
