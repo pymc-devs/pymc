@@ -235,23 +235,26 @@ class TestSample:
     def test_sample_start_good_shape(self, start):
         pm.sampling.mcmc._check_start_shape(self.model, start)
 
-    def test_sample_callback(self):
+    @pytest.mark.parametrize("cores", [1, 2])
+    def test_sample_callback(self, cores):
         callback = mock.Mock()
-        test_cores = [1, 2]
-        with self.model:
-            for cores in test_cores:
-                with warnings.catch_warnings():
-                    warnings.filterwarnings("ignore", ".*number of samples.*", UserWarning)
-                    pm.sample(
-                        10,
-                        tune=0,
-                        chains=2,
-                        step=self.step,
-                        cores=cores,
-                        random_seed=20160911,
-                        callback=callback,
-                    )
-                assert callback.called
+        draws, tune, chains = 10, 2, 2
+        with self.model, warnings.catch_warnings():
+            warnings.filterwarnings("ignore", ".*number of samples.*", UserWarning)
+            pm.sample(
+                draws,
+                tune=tune,
+                chains=chains,
+                step=self.step,
+                cores=cores,
+                random_seed=20160911,
+                callback=callback,
+            )
+
+        assert callback.call_count == chains * (draws + tune)
+        callback_draws = [call.kwargs["draw"] for call in callback.call_args_list]
+        last_draws = sorted((draw.chain, draw.draw_idx) for draw in callback_draws if draw.is_last)
+        assert last_draws == [(chain, draws + tune - 1) for chain in range(chains)]
 
     def test_callback_can_cancel(self):
         trace_cancel_length = 5
