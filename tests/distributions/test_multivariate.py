@@ -861,12 +861,17 @@ class TestMatchesScipy:
         )
 
     def test_stickbreakingweights_invalid(self):
-        sbw = pm.StickBreakingWeights.dist(3.0, 3)
-        sbw_wrong_K = pm.StickBreakingWeights.dist(3.0, 7)
-        assert pm.logp(sbw, np.array([0.4, 0.3, 0.2, 0.15])).eval() == -np.inf
-        assert pm.logp(sbw, np.array([1.1, 0.3, 0.2, 0.1])).eval() == -np.inf
-        assert pm.logp(sbw, np.array([0.4, 0.3, 0.2, -0.1])).eval() == -np.inf
-        assert pm.logp(sbw_wrong_K, np.array([0.4, 0.3, 0.2, 0.1])).eval() == -np.inf
+        value = pt.vector("value")
+        K = pt.lscalar("K")
+        sbw_logp = compile([value, K], pm.logp(pm.StickBreakingWeights.dist(3.0, K), value))
+
+        assert sbw_logp([0.5, 0.25, 0.125, 0.25], 3) == -np.inf
+        assert sbw_logp([0.5, 0.25, 0.125, 0.125], 7) == -np.inf
+
+        # These vectors sum to one and isolate the element check.
+        assert sbw_logp([-0.125, 0.375, 0.375, 0.375], 3) == -np.inf
+        assert sbw_logp([1.125, -0.625, 0.25, 0.25], 3) == -np.inf
+        assert sbw_logp([0, 0.25, 0.25, 0.5], 3) == -np.inf
 
     @pytest.mark.parametrize(
         "alpha,K",
