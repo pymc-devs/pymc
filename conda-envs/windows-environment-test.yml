@@ -16,7 +16,6 @@ dependencies:
 - numpy>=1.25.0
 - pandas>=0.24.0
 - pip
-- polyagamma
 - pytensor>=3.4,<3.5
 - python-graphviz
 - networkx
@@ -30,8 +29,10 @@ dependencies:
 - pre-commit>=2.8.0
 - pytest-cov>=2.5
 - pytest>=3.0
-- mypy=1.19.1
 - types-cachetools
 - pip:
+  # conda-forge has no Python 3.15 builds for these two packages.
+  - mypy==1.19.1
+  - polyagamma
   - numdifftools>=0.9.40
   - mcbackend>=0.4.0
