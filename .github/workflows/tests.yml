@@ -55,7 +55,7 @@ jobs:
     strategy:
       matrix:
         linker: [cvm, numba]
-        python-version: ["3.14"]
+        python-version: ["3.15"]
         test-subset:
           - |
             tests/test_util.py
@@ -250,7 +250,7 @@ jobs:
     strategy:
       matrix:
         linker: [cvm, numba]
-        python-version: ["3.14"]
+        python-version: ["3.15"]
         test-subset:
           - |
             tests/sampling/test_parallel.py
@@ -365,7 +365,7 @@ jobs:
       matrix:
         linker: [cvm, numba]
         os: [windows-2022]
-        python-version: ["3.14"]
+        python-version: ["3.15"]
         test-subset:
           - tests/sampling/test_mcmc.py tests/ode/test_ode.py tests/ode/test_utils.py tests/distributions/test_transform.py tests/variational/test_inference.py
       fail-fast: false

@@ -97,7 +97,7 @@ class TestSimulator:
             pytest.param(
                 "float32",
                 marks=pytest.mark.xfail(
-                    condition=sys.version_info.minor == 14
+                    condition=sys.version_info >= (3, 14)
                     and not isinstance(get_default_mode().linker, NumbaLinker),
                     reason="Needs investigation",
                 ),
