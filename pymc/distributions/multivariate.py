@@ -338,8 +338,14 @@ def precision_mv_normal_logp(op: PrecisionMvNormalRV, value, rng, size, mean, ta
     k = value.shape[-1].astype("floatX")
 
     delta = value - mean
-    quadratic_form = delta.T @ tau @ delta
-    logdet, posdef = _logdet_from_cholesky(pt.linalg.cholesky(tau, lower=True))
+    chol_tau = pt.linalg.cholesky(tau, lower=True)
+    logdet, posdef = _logdet_from_cholesky(chol_tau)
+    # `delta.T` reverses every axis, so a batch of precision matrices was
+    # contracted along the batch dimension and the result was never reduced to
+    # one scalar per observation. The squared norm of `L.T @ delta` is the same
+    # quadratic form, batches like the rest of the graph, and cannot go negative.
+    delta_trans = (chol_tau.mT @ delta[..., None]).squeeze(-1)
+    quadratic_form = (delta_trans**2).sum(axis=-1)
     logp = -0.5 * (k * pt.log(2 * np.pi) + quadratic_form) + logdet
 
     return check_parameters(
