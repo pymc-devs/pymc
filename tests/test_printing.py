@@ -478,7 +478,7 @@ class TestLatexRepr:
 
 def table_to_text(table: Table, width: int = 80) -> str:
     """Render a rich ``Table`` to a plain-text string at a fixed width."""
-    console = Console(width=width)
+    console = Console(width=width, force_terminal=False)
     with console.capture() as capture:
         console.print(table)
     return capture.get()
