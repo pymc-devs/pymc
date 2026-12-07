@@ -369,57 +369,61 @@ class TestData:
             assert pmodel.dim_lengths["row"].eval() == 4
             assert pmodel.dim_lengths["column"].eval() == 5
 
-    def test_implicit_coords_series(self, seeded_test):
+    def test_coords_from_series(self, seeded_test):
         pd = pytest.importorskip("pandas")
         ser_sales = pd.Series(
             data=np.random.randint(low=0, high=30, size=22),
             index=pd.date_range(start="2020-05-01", periods=22, freq="24h", name="date"),
             name="sales",
         )
-        with (
-            pm.Model() as pmodel,
-            pytest.warns(FutureWarning, match="infer_dims_and_coords"),
-        ):
-            pm.Data("sales", ser_sales, dims="date", infer_dims_and_coords=True)
+        with pm.Model() as pmodel:
+            pm.Data("sales", ser_sales, dims="date", coords={"date": ser_sales.index})
 
-        assert "date" in pmodel.coords
         assert len(pmodel.coords["date"]) == 22
         assert pmodel.named_vars_to_dims == {"sales": ("date",)}
 
-    def test_implicit_coords_dataframe(self, seeded_test):
+    def test_coords_from_dataframe(self, seeded_test):
         pd = pytest.importorskip("pandas")
-        N_rows = 5
-        N_cols = 7
-        df_data = pd.DataFrame()
-        for c in range(N_cols):
-            df_data[f"Column {c + 1}"] = np.random.normal(size=(N_rows,))
-        df_data.index.name = "rows"
-        df_data.columns.name = "columns"
+        df_data = pd.DataFrame(
+            np.random.normal(size=(5, 7)), columns=[f"Column {c + 1}" for c in range(7)]
+        )
+        with pm.Model() as pmodel:
+            pm.Data(
+                "observations",
+                df_data,
+                dims=("rows", "columns"),
+                coords={"rows": df_data.index, "columns": df_data.columns},
+            )
 
-        # infer coordinates from index and columns of the DataFrame
-        with (
-            pm.Model() as pmodel,
-            pytest.warns(FutureWarning, match="infer_dims_and_coords"),
-        ):
-            pm.Data("observations", df_data, dims=("rows", "columns"), infer_dims_and_coords=True)
-
-        assert "rows" in pmodel.coords
-        assert "columns" in pmodel.coords
+        assert pmodel.coords["rows"] == tuple(range(5))
+        assert pmodel.coords["columns"] == tuple(df_data.columns)
         assert pmodel.named_vars_to_dims == {"observations": ("rows", "columns")}
 
-    def test_implicit_coords_xarray(self):
+    def test_coords_from_xarray(self):
         xr = pytest.importorskip("xarray")
         data = xr.DataArray([[1, 2, 3], [4, 5, 6]], dims=("y", "x"))
+        with pm.Model(coords={"x": data.coords["x"], "y": data.coords["y"]}) as pmodel:
+            pm.Data("observations", data.transpose("x", "y"), dims=("x", "y"))
+        assert pmodel.named_vars_to_dims == {"observations": ("x", "y")}
+        assert pmodel.coords["x"] == tuple(data.coords["x"].to_numpy())
+        assert pmodel.coords["y"] == tuple(data.coords["y"].to_numpy())
+
+    @pytest.mark.parametrize("library", ["pandas", "polars"])
+    def test_infer_dims_and_coords_deprecated(self, library):
+        lib = pytest.importorskip(library)
+        df = lib.DataFrame({"a": [1.0, 2.0, 3.0], "b": [4.0, 5.0, 6.0]})
         with (
             pm.Model() as pmodel,
             pytest.warns(FutureWarning, match="infer_dims_and_coords"),
         ):
-            pm.Data("observations", data, dims=("x", "y"), infer_dims_and_coords=True)
-        assert "x" in pmodel.coords
-        assert "y" in pmodel.coords
-        assert pmodel.named_vars_to_dims == {"observations": ("x", "y")}
-        assert tuple(pmodel.coords["x"]) == tuple(data.coords["x"].to_numpy())
-        assert tuple(pmodel.coords["y"]) == tuple(data.coords["y"].to_numpy())
+            pm.Data("x", df, dims=("rows", "cols"), infer_dims_and_coords=True)
+        assert pmodel.named_vars_to_dims == {"x": ("rows", "cols")}
+        if library == "pandas":
+            # still infers from the pandas index until the argument is removed
+            assert pmodel.coords["cols"] == ("a", "b")
+        else:
+            # polars has no index: dims are registered without coordinate values
+            assert pmodel.dim_lengths["rows"].eval() == 3
 
     def test_data_kwargs(self):
         strict_value = True
@@ -441,18 +445,6 @@ class TestData:
                 match="Masked arrays or arrays with `nan` entries are not supported.",
             ):
                 pm.Data("x", [0, 1, np.nan, 2])
-
-    def test_infer_dims_and_coords_polars_does_not_crash(self):
-        pl = pytest.importorskip("polars")
-        df = pl.DataFrame({"a": [1.0, 2.0, 3.0], "b": [4.0, 5.0, 6.0]})
-        with (
-            pm.Model() as pmodel,
-            pytest.warns(FutureWarning, match="infer_dims_and_coords"),
-        ):
-            pm.Data("x", df, dims=("rows", "cols"), infer_dims_and_coords=True)
-        assert pmodel.named_vars_to_dims == {"x": ("rows", "cols")}
-        assert pmodel.dim_lengths["rows"].eval() == 3
-        assert pmodel.dim_lengths["cols"].eval() == 2
 
     def test_set_data_polars(self):
         pl = pytest.importorskip("polars")

@@ -191,10 +191,9 @@ def convert_data(data) -> np.ndarray | Variable:
     return smarttypeX(ret)
 
 
-# Give `as_tensor_variable` a cooperative fallback for dataframe-like inputs without
-# importing any dataframe library eagerly. The first time a narwhals-supported type
-# (pandas, polars, pyarrow, ...) reaches the `object` default, the handler is registered
-# for that exact type and later calls dispatch directly.
+# Let `pt.as_tensor_variable` accept DataFrames and Series from any library narwhals
+# supports (pandas, polars, pyarrow, ...). The check below only runs for types PyTensor
+# cannot already convert, so PyMC never has to import those libraries itself.
 add_lazy_dispatcher(_as_tensor_variable)
 
 
