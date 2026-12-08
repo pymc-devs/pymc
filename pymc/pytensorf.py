@@ -139,25 +139,7 @@ def convert_data(data) -> np.ndarray | Variable:
         convert_data(np.array([1.0, np.nan]))  # masked array, second entry masked
     """
     ret: np.ndarray | Variable
-    if isinstance(data, Variable):
-        ret = data
-    elif sparse.issparse(data):
-        ret = data
-    elif isinstance(data, np.ma.MaskedArray):
-        if not data.mask.any():
-            # empty mask
-            ret = data.filled()
-        else:
-            # already masked and rightly so
-            ret = data
-    elif isinstance(data, np.ndarray):
-        # already a ndarray, but not masked
-        if np.issubdtype(data.dtype, np.floating) and np.any(mask := np.isnan(data)):
-            ret = np.ma.MaskedArray(data, mask)
-        else:
-            # no masking required
-            ret = data
-    elif (converted := _narwhals_to_numpy(data)) is not None:
+    if (converted := _narwhals_to_numpy(data)) is not None:
         # any DataFrame or Series narwhals knows about (pandas, polars, pyarrow, ...)
         vals, mask = converted
         if mask.any():
@@ -180,6 +162,26 @@ def convert_data(data) -> np.ndarray | Variable:
             ret = np.ma.MaskedArray(vals, mask)
         else:
             ret = vals
+    elif isinstance(data, np.ndarray):
+        if isinstance(data, np.ma.MaskedArray):
+            if not data.mask.any():
+                # empty mask
+                ret = data.filled()
+            else:
+                # already masked and rightly so
+                ret = data
+        else:
+            # already a ndarray, but not masked
+            mask = np.isnan(data)
+            if np.any(mask):
+                ret = np.ma.MaskedArray(data, mask)
+            else:
+                # no masking required
+                ret = data
+    elif isinstance(data, Variable):
+        ret = data
+    elif sparse.issparse(data):
+        ret = data
     else:
         ret = np.asarray(data)
 

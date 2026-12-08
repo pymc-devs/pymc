@@ -252,16 +252,12 @@ def Data(
     name : str
         The name for this variable.
     value : array_like, DataFrame or Series
-        A value to associate with this variable. Accepts anything convertible to a
-        numpy array, an :class:`xarray.DataArray`, a scipy sparse matrix, or any
-        DataFrame or Series supported by `narwhals <https://narwhals-dev.github.io/narwhals/>`_
-        (pandas, polars, pyarrow, ...). Lazy frames are collected.
+        A value to associate with this variable, e.g. a numpy array or a pandas or polars
+        DataFrame or Series.
     dims : str, tuple of str or tuple of None, optional
         Dimension names of the random variables (as opposed to the shapes of these
-        random variables). See ArviZ documentation for more information about
-        dimensions and coordinates: :doc:`arviz_base:tutorial/WorkingWithDataTree`.
-        If this parameter is not specified, the random variables will not have dimension
-        names.
+        random variables). If this parameter is not specified, the random variables
+        will not have dimension names.
     coords : dict, optional
         Coordinate values to set for new dimensions introduced by this ``Data`` variable.
     infer_dims_and_coords : bool, default=False
