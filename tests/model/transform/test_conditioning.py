@@ -385,3 +385,56 @@ def test_remove_value_transforms():
     new_p = new_m["p"]
     new_q = new_m["q"]
     assert new_m.rvs_to_transforms == {new_p: logodds, new_q: None}
+
+
+def test_observe_impute_missing_regular_and_dims():
+    import xarray as xr
+
+    from pymc import dims as pmd
+    from pymc.logprob.transforms import LogTransform
+
+    Y_np = np.array([[1.0, 2.0], [np.nan, 3.0]], dtype=config.floatX)
+    Y_xr = xr.DataArray(Y_np, dims=("a", "b"))
+    coords = {"a": [0, 1], "b": [0, 1]}
+
+    # Silent NaNs without opting into imputation must raise ValueError
+    with pm.Model(coords=coords) as m_dims:
+        mu_a = pmd.Normal("mu_a", 0, 1, dims="a")
+        pmd.Normal("obs", mu_a, 1.0, dims=("a", "b"))
+
+    with pytest.raises(ValueError, match="impute_nan"):
+        observe(m_dims, {"obs": Y_xr})
+
+    # Opt-in via impute_missing=True or pm.impute_nan(...)
+    m_imp1 = observe(m_dims, {"obs": Y_xr}, impute_missing=True)
+    m_imp2 = observe(m_dims, {"obs": pm.impute_nan(Y_xr)})
+    assert "obs_observed" in m_imp1.named_vars
+    assert "obs_unobserved" in m_imp1.named_vars
+    assert m_imp1["obs"] in m_imp1.deterministics
+    assert m_imp1.named_vars_to_dims["obs"] == ("a", "b")
+
+    ip1 = m_imp1.initial_point()
+    ip2 = m_imp2.initial_point()
+    assert ip1["obs_unobserved"].shape == (1,)
+    np.testing.assert_allclose(m_imp1.compile_logp()(ip1), m_imp2.compile_logp()(ip2))
+
+    # Constrained DimDistribution preserves transform in observe()
+    with pm.Model(coords=coords) as m_pos:
+        sigma = pmd.HalfNormal("sigma", 1.0, dims="a")
+        pmd.HalfNormal("obs", sigma=sigma, dims=("b", "a"))
+    m_pos_obs = observe(m_pos, {"obs": Y_xr}, impute_missing=True)
+    assert isinstance(
+        m_pos_obs.rvs_to_transforms[m_pos_obs["obs_unobserved"]],
+        LogTransform,
+    )
+    assert np.isfinite(m_pos_obs.compile_logp()(m_pos_obs.initial_point()))
+
+    # Regular model with observe(..., missing_masks=...) and Data
+    with pm.Model(coords=coords) as m_reg:
+        y_data = pm.Data("y_data", np.array([[1, 2], [-1, 3]], dtype=np.int64), dims=("a", "b"))
+        lam = pm.Exponential("lam", 1.0, dims="a")
+        pm.Poisson("obs", mu=lam[:, None], dims=("a", "b"))
+    mask_arr = np.array([[False, False], [True, False]], dtype=bool)
+    m_reg_obs = observe(m_reg, {"obs": y_data}, missing_masks={"obs": mask_arr})
+    assert m_reg_obs["obs_observed"].type.dtype.startswith("int")
+    assert np.isfinite(m_reg_obs.compile_logp()(m_reg_obs.initial_point()))
