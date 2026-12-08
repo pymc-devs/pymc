@@ -12,6 +12,7 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
+import sys
 import warnings
 
 from collections.abc import Iterable, Sequence
@@ -38,7 +39,7 @@ from pytensor.graph.fg import FunctionGraph, Output
 from pytensor.graph.op import HasInnerGraph
 from pytensor.graph.replace import clone_replace
 from pytensor.graph.rewriting.basic import graph_rewriter
-from pytensor.graph.traversal import explicit_graph_inputs, graph_inputs, walk
+from pytensor.graph.traversal import ancestors, explicit_graph_inputs, graph_inputs, walk
 from pytensor.scalar.basic import Cast
 from pytensor.scan.op import Scan
 from pytensor.tensor.basic import _as_tensor_variable, infer_shape_db
@@ -81,6 +82,13 @@ __all__ = [
 
 def convert_observed_data(data) -> np.ndarray | Variable:
     """Convert user provided dataset to accepted formats."""
+    from pymc.data import ImputedData
+
+    if isinstance(data, ImputedData):
+        if isgenerator(data.data):
+            raise TypeError("Data passed to `observed` cannot be a generator.")
+        return data
+
     if isgenerator(data):
         raise TypeError("Data passed to `observed` cannot be a generator.")
     return convert_data(data)
@@ -196,8 +204,28 @@ def extract_obs_data(x: TensorVariable) -> np.ndarray:
             mask = np.zeros_like(array_data)
             mask[mask_idx] = 1
             return np.ma.MaskedArray(array_data, mask)
+        if "pytensor.xtensor" in sys.modules:
+            from pytensor.xtensor.basic import TensorFromXTensor, XTensorFromTensor
+            from pytensor.xtensor.shape import Transpose
+
+            if isinstance(x.owner.op, TensorFromXTensor | XTensorFromTensor):
+                return extract_obs_data(x.owner.inputs[0])
+            if isinstance(x.owner.op, Transpose):
+                inp = x.owner.inputs[0]
+                perm = [inp.type.dims.index(d) for d in x.type.dims]
+                return np.transpose(extract_obs_data(inp), perm)
 
     if not len(list(explicit_graph_inputs(x))) and not rvs_in_graph(x):
+        if "pytensor.xtensor" in sys.modules:
+            from pytensor.xtensor.basic import TensorFromXTensor
+
+            xtensor_replacements = {
+                var: pt.as_tensor(extract_obs_data(var))
+                for var in ancestors([x])
+                if var.owner is not None and isinstance(var.owner.op, TensorFromXTensor)
+            }
+            if xtensor_replacements:
+                x = clone_replace([x], replace=xtensor_replacements)[0]
         return x.eval(mode=_cheap_eval_mode)
 
     raise TypeError(f"Data cannot be extracted from {x}")

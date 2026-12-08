@@ -45,7 +45,7 @@ from pytensor.tensor.variable import TensorConstant, TensorVariable
 from pytensor.utils import lazy_scipy_module
 
 from pymc.blocking import DictToArrayBijection, RaveledVars
-from pymc.data import MinibatchOp, is_valid_observed
+from pymc.data import ImputedData, MinibatchOp, is_valid_observed
 from pymc.exceptions import (
     BlockModelAccessError,
     ImputationWarning,
@@ -1677,6 +1677,132 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
         )
 
 
+def _unwrap_model_named(var: Variable) -> Variable:
+    while var.owner is not None and var.owner.op.__class__.__name__ == "ModelNamed":
+        var = var.owner.inputs[0]
+    return var
+
+
+def _slice_observed_values(obs_data_or_var, observed_mask, target_dtype: str) -> TensorVariable:
+    """Slice observed entries using ``observed_mask`` and cast to ``target_dtype``."""
+    if isinstance(obs_data_or_var, Variable):
+        observed_data_var = as_tensor(obs_data_or_var)[observed_mask]
+        if observed_data_var.type.dtype != target_dtype:
+            observed_data_var = pt.cast(observed_data_var, target_dtype)
+        return observed_data_var
+    return pt.as_tensor(np.asarray(obs_data_or_var[observed_mask]).astype(target_dtype))
+
+
+def _resolve_regular_imputed_data(imputed: ImputedData, rv_var: TensorVariable):
+    """Extract unflattened data and boolean mask for explicit imputation."""
+    raw_data = imputed.data
+    raw_mask = imputed.mask
+
+    if raw_mask is None:
+        unwrapped_data = (
+            _unwrap_model_named(raw_data) if isinstance(raw_data, Variable) else raw_data
+        )
+        if isinstance(unwrapped_data, SharedVariable):
+            val = unwrapped_data.get_value()
+            if raw_data.ndim != rv_var.ndim:
+                raise ShapeError(
+                    "Dimensionality of data and RV don't match.",
+                    actual=raw_data.ndim,
+                    expected=rv_var.ndim,
+                )
+            if np.issubdtype(val.dtype, np.floating):
+                mask = np.isnan(val)
+            else:
+                mask = np.zeros(val.shape, dtype=bool)
+            if not np.any(mask):
+                data_out = (
+                    raw_data
+                    if raw_data.type.dtype == rv_var.dtype
+                    else pt.cast(raw_data, rv_var.dtype)
+                )
+                return data_out, None
+            if rv_var.dtype.startswith(("int", "uint")) and not raw_data.type.dtype.startswith(
+                ("int", "uint")
+            ):
+                raise TypeError(
+                    f"Symbolic observed data for discrete RV '{rv_var.name}' must have integer dtype, "
+                    f"got {raw_data.type.dtype}."
+                )
+            return raw_data, mask
+
+        converted = convert_observed_data(raw_data)
+        if isinstance(converted, Variable):
+            raise ValueError(
+                "Cannot infer missing mask from symbolic observed Variable without an explicit boolean mask."
+            )
+        if converted.ndim != rv_var.ndim:
+            raise ShapeError(
+                "Dimensionality of data and RV don't match.",
+                actual=converted.ndim,
+                expected=rv_var.ndim,
+            )
+        mask = getattr(converted, "mask", None)
+        if mask is None:
+            return converted.astype(rv_var.dtype), None
+        return np.asarray(converted.data), np.asarray(mask, dtype=bool)
+
+    if isinstance(raw_mask, Variable):
+        if raw_mask.type.dtype != "bool":
+            raise ValueError(f"mask must have boolean dtype, got {raw_mask.type.dtype}")
+        mask_out = as_tensor(raw_mask)
+    else:
+        mask_arr = np.asarray(raw_mask.to_numpy() if hasattr(raw_mask, "to_numpy") else raw_mask)
+        if mask_arr.dtype != bool:
+            raise ValueError(f"mask must have boolean dtype, got {mask_arr.dtype}")
+        mask_out = mask_arr
+
+    if mask_out.ndim > rv_var.ndim:
+        raise ShapeError(
+            "Mask dimensionality cannot exceed RV dimensionality.",
+            actual=mask_out.ndim,
+            expected=rv_var.ndim,
+        )
+
+    if isinstance(raw_data, Variable):
+        if raw_data.ndim != rv_var.ndim:
+            raise ShapeError(
+                "Dimensionality of data and RV don't match.",
+                actual=raw_data.ndim,
+                expected=rv_var.ndim,
+            )
+        if rv_var.dtype.startswith(("int", "uint")) and not raw_data.type.dtype.startswith(
+            ("int", "uint")
+        ):
+            raise TypeError(
+                f"Symbolic observed data for discrete RV '{rv_var.name}' must have integer dtype, "
+                f"got {raw_data.type.dtype}."
+            )
+        if not isinstance(mask_out, Variable) and not np.any(mask_out):
+            data_out = (
+                raw_data if raw_data.type.dtype == rv_var.dtype else pt.cast(raw_data, rv_var.dtype)
+            )
+            return data_out, None
+        return raw_data, mask_out
+
+    arr = np.asarray(raw_data.to_numpy() if hasattr(raw_data, "to_numpy") else raw_data)
+    if arr.ndim != rv_var.ndim:
+        raise ShapeError(
+            "Dimensionality of data and RV don't match.",
+            actual=arr.ndim,
+            expected=rv_var.ndim,
+        )
+    if isinstance(mask_out, Variable):
+        if rv_var.dtype.startswith(("int", "uint")) and not np.issubdtype(arr.dtype, np.integer):
+            raise TypeError(
+                f"Observed data for discrete RV '{rv_var.name}' with symbolic mask must have integer dtype, "
+                f"got {arr.dtype}."
+            )
+        return arr.astype(rv_var.dtype), mask_out
+    if not np.any(mask_out):
+        return arr.astype(rv_var.dtype), None
+    return arr, mask_out
+
+
 class Model(BaseModel):
     """Encapsulates the variables and likelihood factors of a model.
 
@@ -2044,21 +2170,31 @@ class Model(BaseModel):
         TensorVariable
         """
         name = rv_var.name
-        data = convert_observed_data(data).astype(rv_var.dtype)
+        explicit_impute = isinstance(data, ImputedData)
+        if explicit_impute:
+            if total_size is not None:
+                raise ValueError("total_size is not compatible with imputed variables")
+            obs_data_or_var, mask = _resolve_regular_imputed_data(data, rv_var)
+        else:
+            data = convert_observed_data(data).astype(rv_var.dtype)
 
-        if data.ndim != rv_var.ndim:
-            raise ShapeError(
-                "Dimensionality of data and RV don't match.", actual=data.ndim, expected=rv_var.ndim
-            )
+            if data.ndim != rv_var.ndim:
+                raise ShapeError(
+                    "Dimensionality of data and RV don't match.",
+                    actual=data.ndim,
+                    expected=rv_var.ndim,
+                )
 
-        mask = getattr(data, "mask", None)
+            mask = getattr(data, "mask", None)
+
         if mask is not None:
-            impute_message = (
-                f"Data in {rv_var} contains missing values and"
-                " will be automatically imputed from the"
-                " sampling distribution."
-            )
-            warnings.warn(impute_message, ImputationWarning)
+            if not explicit_impute:
+                impute_message = (
+                    f"Data in {rv_var} contains missing values and"
+                    " will be automatically imputed from the"
+                    " sampling distribution."
+                )
+                warnings.warn(impute_message, ImputationWarning)
 
             if total_size is not None:
                 raise ValueError("total_size is not compatible with imputed variables")
@@ -2070,12 +2206,15 @@ class Model(BaseModel):
                 (unobserved_rv, _),
                 joined_rv,
             ) = create_partial_observed_rv(rv_var, mask)
-            observed_data = pt.as_tensor(data.data[observed_mask])
+            if explicit_impute:
+                observed_data = _slice_observed_values(obs_data_or_var, observed_mask, rv_var.dtype)
+            else:
+                observed_data = pt.as_tensor(data.data[observed_mask])
 
             # Register ObservedRV corresponding to observed component
             observed_rv.name = f"{name}_observed"
             self.create_value_var(
-                observed_rv, transform=transform, default_transform=None, value_var=observed_data
+                observed_rv, transform=None, default_transform=None, value_var=observed_data
             )
             self.add_named_variable(observed_rv)
             self.observed_RVs.append(observed_rv)
@@ -2093,6 +2232,8 @@ class Model(BaseModel):
             rv_var = Deterministic(name, joined_rv, self, dims)
 
         else:
+            if explicit_impute:
+                data = obs_data_or_var
             if sparse.issparse(data):
                 import pytensor.sparse as pt_sparse
 
