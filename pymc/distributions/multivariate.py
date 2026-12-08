@@ -20,6 +20,7 @@ import numpy as np
 import pytensor
 import pytensor.tensor as pt
 
+from pytensor.assumptions import assume
 from pytensor.graph import node_rewriter
 from pytensor.graph.basic import Variable
 from pytensor.raise_op import Assert
@@ -148,8 +149,7 @@ def quaddist_matrix(cov=None, chol=None, tau=None, lower=True, *args, **kwargs):
         if not lower:
             chol = chol.mT
 
-        # tag as lower triangular to enable pytensor rewrites of chol(l.l') -> l
-        chol.tag.lower_triangular = True
+        chol = assume(chol, lower_triangular=True)
         cov = chol @ chol.mT
 
     return cov
