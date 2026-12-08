@@ -568,3 +568,150 @@ def test_model_table():
  beta_subject_penalty =  Potential(f(beta_subject))      subject[20]
 """
     assert [s.strip() for s in table_txt.splitlines()] == [s.strip() for s in expected.splitlines()]
+
+
+def _model_with_long_rv():
+    """Model with a long CustomDist argument list and a short one."""
+
+    def dist(*params):
+        return pm.Normal.dist(0, 1, size=params[-1])
+
+    with pm.Model(coords={"obs": range(3)}) as model:
+        a = pm.Normal("a", 0, 1)
+        b = pm.Normal("b", 0, 1)
+        pm.Data("data", np.arange(3), dims="obs")
+        pm.CustomDist(
+            "long",
+            10,
+            20,
+            30,
+            a + b,
+            50,
+            60,
+            70,
+            dist=dist,
+            class_name="CustomLong",
+        )
+        pm.CustomDist("short", 10, 20, dist=dist, class_name="CustomShort")
+        pm.Deterministic("det", a + b)
+        pm.Potential("penalty", -pm.math.abs(a))
+
+    return model
+
+
+def test_model_table_truncate_rv():
+    model = _model_with_long_rv()
+
+    default_table_txt = table_to_text(model.table(), width=200)
+    assert "CustomLong(10, 20, 30, f(a, b), 50, 60, 70)" in default_table_txt
+    assert "CustomShort(10, 20)" in default_table_txt
+    assert table_to_text(model.table(truncate_rv=None), width=200) == default_table_txt
+
+    truncated_table_txt = table_to_text(model.table(truncate_rv=20), width=200)
+    # Keep complete leading arguments, including an argument with a nested comma,
+    # and add an ellipsis for the omitted ones.
+    assert "CustomLong(10, 20, 30, f(a, b), ...)" in truncated_table_txt
+    assert "CustomLong(10, 20, 30, f(a, b), 50" not in truncated_table_txt
+    # A short parameter list fits and is left unchanged.
+    assert "CustomShort(10, 20)" in truncated_table_txt
+
+    tiny_budget_table_txt = table_to_text(model.table(truncate_rv=1), width=200)
+    # If no complete argument fits, keep a readable distribution name and no partial argument.
+    assert "CustomLong(...)" in tiny_budget_table_txt
+    assert "CustomLong(, " not in tiny_budget_table_txt
+
+
+def test_model_table_truncate_rv_preserves_other_rows_and_apis():
+    model = _model_with_long_rv()
+
+    default_table_txt = table_to_text(model.table(), width=200)
+    truncated_table_txt = table_to_text(model.table(truncate_rv=20), width=200)
+
+    for fragment in ("data =  Data", "obs[3]", "penalty =  Potential(f(a))", "det =  f(b, a)"):
+        assert fragment in default_table_txt
+        assert fragment in truncated_table_txt
+
+    default_parameter_count = next(
+        line for line in default_table_txt.splitlines() if "Parameter count" in line
+    )
+    truncated_parameter_count = next(
+        line for line in truncated_table_txt.splitlines() if "Parameter count" in line
+    )
+    assert default_parameter_count.strip() == truncated_parameter_count.strip()
+
+    # Deterministic truncation is unaffected by the new option.
+    det_truncated_txt = table_to_text(model.table(truncate_deterministic=5), width=200)
+    assert "det =  f(b, ...)" in det_truncated_txt
+    assert "CustomLong(10, 20, 30, f(a, b), 50, 60, 70)" in det_truncated_txt
+
+    # The option is forwarded through both public table APIs.
+    assert table_to_text(model_table(model, truncate_rv=20), width=200) == truncated_table_txt
+
+
+def _custom_dist_with_size(*params):
+    return pm.Normal.dist(0, 1, size=params[-1])
+
+
+def test_model_table_truncate_rv_observed():
+    observed = np.arange(3)
+
+    with pm.Model(coords={"obs_dim": range(3)}) as model:
+        observed_rv = pm.CustomDist(
+            "observed_long",
+            10,
+            20,
+            30,
+            40,
+            50,
+            60,
+            observed=observed,
+            dist=_custom_dist_with_size,
+            class_name="CustomObserved",
+            dims="obs_dim",
+        )
+
+    # The observed values and the distribution agree on the shape.
+    assert tuple(observed_rv.shape.eval()) == observed.shape
+
+    default_table_txt = table_to_text(model.table(), width=200)
+    assert "CustomObserved(10, 20, 30, 40, 50, 60)" in default_table_txt
+    assert "obs_dim[3]" in default_table_txt
+    assert table_to_text(model.table(truncate_rv=None), width=200) == default_table_txt
+
+    truncated_table_txt = table_to_text(model.table(truncate_rv=15), width=200)
+    # Only complete leading arguments are kept.
+    assert "CustomObserved(10, 20, 30, 40, ...)" in truncated_table_txt
+    assert "CustomObserved(10, 20, 30, 40, 50" not in truncated_table_txt
+    assert table_to_text(model_table(model, truncate_rv=15), width=200) == truncated_table_txt
+
+
+def test_model_table_truncate_rv_exact_length_boundary():
+    with pm.Model() as model:
+        pm.CustomDist(
+            "boundary", 10, 20, 30, 40, dist=_custom_dist_with_size, class_name="Boundary"
+        )
+
+    # "10, 20, 30, 40" is 14 characters, including the comma-space separators.
+    # The distribution name, parentheses and any ellipsis are not counted.
+    exact_length_table_txt = table_to_text(model.table(truncate_rv=14), width=200)
+    assert "Boundary(10, 20, 30, 40)" in exact_length_table_txt
+    assert "Boundary(10, 20, 30, 40, ...)" not in exact_length_table_txt
+
+    one_short_table_txt = table_to_text(model.table(truncate_rv=13), width=200)
+    # One character less omits the final whole argument instead of truncating it.
+    assert "Boundary(10, 20, 30, ...)" in one_short_table_txt
+    assert "Boundary(10, 20, 30, 40" not in one_short_table_txt
+
+
+def test_model_table_truncate_rv_zero_budget():
+    with pm.Model() as model:
+        pm.CustomDist(
+            "zero_budget", 10, 20, dist=_custom_dist_with_size, class_name="ZeroBudget"
+        )
+
+    zero_budget_table_txt = table_to_text(model.table(truncate_rv=0), width=200)
+    # A nonempty parameter list cannot fit, so no argument is shown.
+    assert "ZeroBudget(...)" in zero_budget_table_txt
+    assert "ZeroBudget(10" not in zero_budget_table_txt
+    assert "ZeroBudget(, " not in zero_budget_table_txt
+    assert "ZeroBudget(, ...)" not in zero_budget_table_txt

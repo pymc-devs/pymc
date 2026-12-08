@@ -63,17 +63,7 @@ def str_for_dist(
     dist_op = dist.owner.op
 
     if include_params:
-        try:
-            dist_args = dist.owner.op.dist_params(dist.owner)
-        except Exception:
-            # Can happen with SymbolicRandomVariable without extended_signature
-            dist_args = [
-                x for x in dist.owner.inputs if not isinstance(x.type, RandomType | NoneTypeT)
-            ]
-
-        dist_args_str = [
-            _str_for_input_var(a, formatting=formatting, named_vars=named_vars) for a in dist_args
-        ]
+        dist_args_str = _dist_args_str(dist, formatting=formatting, named_vars=named_vars)
 
     if (print_name := getattr(dist_op, "_print_name", None)) is not None:
         dist_name = print_name[formatting == "latex"]
@@ -112,6 +102,48 @@ def str_for_dist(
                 return rf"{print_name} ~ {dist_name}"
             else:
                 return dist_name
+
+
+def _dist_args_str(dist: Variable, formatting: str, named_vars: set[Variable]) -> list[str]:
+    """Format the distribution parameters of a random variable."""
+    try:
+        dist_args = dist.owner.op.dist_params(dist.owner)
+    except Exception:
+        # Can happen with SymbolicRandomVariable without extended_signature
+        dist_args = [
+            x for x in dist.owner.inputs if not isinstance(x.type, RandomType | NoneTypeT)
+        ]
+
+    return [_str_for_input_var(a, formatting=formatting, named_vars=named_vars) for a in dist_args]
+
+
+def _truncate_dist_expression(
+    dist: Variable, expression: str, max_params_length: int, named_vars: set[Variable]
+) -> str:
+    """Shorten a distribution expression to complete leading arguments.
+
+    ``max_params_length`` bounds the displayed parameter text (the arguments joined by
+    ``", "``), excluding the distribution name, parentheses and any ellipsis. The
+    expression is left unchanged when the parameters already fit. If no complete
+    argument fits, only the distribution name and an ellipsis are kept.
+    """
+    dist_name = expression.partition("(")[0]
+    dist_args_str = _dist_args_str(dist, formatting="plain", named_vars=named_vars)
+    if len(", ".join(dist_args_str)) <= max_params_length:
+        return expression
+
+    shown_args: list[str] = []
+    params_length = 0
+    for arg in dist_args_str:
+        arg_length = len(arg) + (2 if shown_args else 0)
+        if params_length + arg_length > max_params_length:
+            break
+        shown_args.append(arg)
+        params_length += arg_length
+
+    if not shown_args:
+        return f"{dist_name}(...)"
+    return f"{dist_name}({', '.join(shown_args)}, ...)"
 
 
 def str_for_data_var(
@@ -391,6 +423,7 @@ def _variable_expression(
     model: Model,
     var: Variable,
     truncate_deterministic: int | None,
+    truncate_rv: int | None,
     named_vars: set[Variable],
 ) -> str:
     """Get the expression of a variable in a human-readable format."""
@@ -414,6 +447,8 @@ def _variable_expression(
         ).split(" ~ ")[1]
     else:
         var_expr = str_for_dist(var, named_vars=named_vars).split(" ~ ")[1]
+        if truncate_rv is not None:
+            var_expr = _truncate_dist_expression(var, var_expr, truncate_rv, named_vars)
     return var_expr
 
 
@@ -447,6 +482,7 @@ def model_table(
     *,
     split_groups: bool = True,
     truncate_deterministic: int | None = None,
+    truncate_rv: int | None = None,
     parameter_count: bool = True,
 ) -> Table:
     """Create a rich table with a summary of the model's variables and their expressions.
@@ -460,6 +496,12 @@ def model_table(
         will be separated by a section.
     truncate_deterministic : int | None
         If not None, truncate the expression of deterministic variables that go beyond this length.
+    truncate_rv : int | None
+        If not None, truncate the parameter list of random variables whose displayed
+        arguments are longer than this many characters. Only complete leading arguments
+        are shown, followed by an ellipsis if any are omitted. The limit applies to the
+        displayed argument text, excluding the distribution name, parentheses and the
+        ellipsis, so the full expression may be longer than the limit.
     parameter_count : bool
         If True, add a row with the total number of parameters in the model.
 
@@ -556,7 +598,9 @@ def model_table(
         for var in group:
             var_name = var.name
             sep = f"[b]{' ~' if (var in model.basic_RVs) else ' ='}[/b]"
-            var_expr = _variable_expression(model, var, truncate_deterministic, named_vars)
+            var_expr = _variable_expression(
+                model, var, truncate_deterministic, truncate_rv, named_vars
+            )
             dims_expr = _dims_expression(model, var)
             table.add_row(var_name + sep, var_expr, dims_expr)
 
