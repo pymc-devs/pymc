@@ -1220,7 +1220,7 @@ class Categorical(Discrete):
             pt.lt(value, 0),
             -np.inf,
             pt.switch(
-                pt.gt(value, k - 1),
+                pt.ge(value, k - 1),
                 0,
                 safe_value_p,
             ),

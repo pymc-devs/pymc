@@ -182,6 +182,9 @@ class TestMatchesScipy:
             lambda q, lower, upper: st.uniform.ppf(q=q, loc=lower, scale=upper - lower),
             skip_paramdomain_outside_edge_test=True,
         )
+        point_mass = pm.Uniform.dist(lower=1, upper=1)
+        npt.assert_equal(logcdf(point_mass, [0, 1, 2]).eval(), [-np.inf, 0, 0])
+
         # Custom logp / logcdf check for invalid parameters
         invalid_dist = pm.Uniform.dist(lower=1, upper=0)
         with pytensor.config.change_flags(mode=Mode("py")):
@@ -348,6 +351,7 @@ class TestMatchesScipy:
             lambda value, mu, lam, alpha: st.invgauss.logcdf(
                 value, mu=mu / lam, scale=lam, loc=alpha
             ),
+            check_support_endpoints=False,  # The lower support bound is alpha.
         )
 
     @pytest.mark.parametrize(
@@ -756,6 +760,7 @@ class TestMatchesScipy:
             Rplus,
             {"alpha": Rplusbig, "m": Rplusbig},
             lambda value, alpha, m: st.pareto.logcdf(value, alpha, scale=m),
+            check_support_endpoints=False,  # The lower support bound is m.
         )
         check_icdf(
             pm.Pareto,

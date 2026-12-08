@@ -320,13 +320,13 @@ class Uniform(BoundedContinuous):
 
     def logcdf(value, lower, upper):
         res = pt.switch(
-            pt.lt(value, lower),
-            -np.inf,
+            pt.lt(value, upper),
             pt.switch(
-                pt.lt(value, upper),
+                pt.le(value, lower),
+                -np.inf,
                 pt.log(value - lower) - pt.log(upper - lower),
-                0,
             ),
+            0,
         )
 
         return check_parameters(
@@ -1262,7 +1262,7 @@ class Beta(UnitContinuous):
 
     def logcdf(value, alpha, beta):
         logcdf = pt.switch(
-            pt.lt(value, 0),
+            pt.le(value, 0),
             -np.inf,
             pt.switch(
                 pt.lt(value, 1),
@@ -1386,7 +1386,7 @@ class Kumaraswamy(UnitContinuous):
 
     def logcdf(value, a, b):
         res = pt.switch(
-            pt.lt(value, 0),
+            pt.le(value, 0),
             -np.inf,
             pt.switch(
                 pt.lt(value, 1),
@@ -2194,7 +2194,7 @@ class Pareto(BoundedContinuous):
         arg = (m / value) ** alpha
 
         res = pt.switch(
-            pt.lt(value, m),
+            pt.le(value, m),
             -np.inf,
             pt.switch(
                 pt.le(arg, 1e-5),
@@ -2644,7 +2644,7 @@ class InverseGamma(PositiveContinuous):
 
     def logcdf(value, alpha, beta):
         res = pt.switch(
-            pt.lt(value, 0),
+            pt.le(value, 0),
             -np.inf,
             pt.log(pt.gammaincc(alpha, beta / value)),
         )

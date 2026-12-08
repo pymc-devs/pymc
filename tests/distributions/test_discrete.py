@@ -406,6 +406,19 @@ class TestMatchesScipy:
             paramdomains,
         )
 
+    def test_categorical_logcdf_at_upper_bound(self):
+        logits = pt.vector("logits", shape=(3,))
+        rv = pm.Categorical.dist(logit_p=logits)
+        logcdf = pm.logcdf(rv, 2)
+        logccdf = pm.logccdf(rv, 2)
+        gradient = pt.grad(rewrite_pregrad(pt.exp(logccdf)), logits, disconnected_inputs="ignore")
+        fn = pm.compile([logits], [logcdf, logccdf, gradient])
+
+        logcdf_value, logccdf_value, grad = fn([0.0, 0.0, 0.0])
+        np.testing.assert_equal(logcdf_value, 0)
+        np.testing.assert_equal(logccdf_value, -np.inf)
+        np.testing.assert_array_equal(grad, np.zeros(3))
+
     @pytest.mark.parametrize("method", (logp, logcdf), ids=lambda x: x.__name__)
     def test_categorical_logp_batch_dims(self, method):
         # Core case
