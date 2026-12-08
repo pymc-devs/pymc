@@ -168,8 +168,11 @@ logprob_rewrites_db.register(
 # local_join_dims/local_split_dims are excluded so that JoinDims/SplitDims survive
 # until the measurable rewrites (and their measurable subclasses survive after);
 # non-measurable ones are still lowered to Reshape when the logp graph is compiled
+# Preserve structural assumptions across the transition from the IR to the logp graph.
+# Draining them here would leave the facts in the IR's FunctionGraph.
 CANONICALIZE_IR_QUERY_ARGS = (
     "+canonicalize",
+    "-local_drain_specify_assumptions",
     "-local_eager_useless_unbatched_blockwise",
     "-local_join_dims",
     "-local_split_dims",
