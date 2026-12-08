@@ -11,18 +11,28 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
+import sys
 import warnings
 
 from collections.abc import Mapping, Sequence
 from typing import Any, Union
 
 import pytensor
+import pytensor.tensor as pt
 
-from pytensor.graph import Constant, ancestors
+from pytensor.graph import Constant, Variable, ancestors
 from pytensor.tensor import TensorVariable
 
+from pymc.data import ImputedData, _assert_no_missing_observed
+from pymc.distributions.distribution import create_partial_observed_rv
+from pymc.distributions.transforms import _default_transform
 from pymc.logprob.transforms import Transform
-from pymc.model.core import BaseModel, Model
+from pymc.model.core import (
+    BaseModel,
+    Model,
+    _resolve_regular_imputed_data,
+    _slice_observed_values,
+)
 from pymc.model.fgraph import (
     ModelDeterministic,
     ModelFreeRV,
@@ -39,12 +49,36 @@ from pymc.model.transform.basic import (
     parse_vars,
     prune_vars_detached_from_observed,
 )
-from pymc.pytensorf import replace_vars_in_graphs, rvs_in_graph, toposort_replace
+from pymc.pytensorf import (
+    NotConstantValueError,
+    constant_fold,
+    replace_vars_in_graphs,
+    rvs_in_graph,
+    toposort_replace,
+)
 from pymc.util import get_transformed_name, get_untransformed_name
 
 
+def _build_unobserved_value_var(
+    unobserved_rv: TensorVariable, unobs_name: str, unobs_transform: Transform | None
+) -> TensorVariable:
+    """Create a properly named value variable for an unobserved split RV."""
+    if unobs_transform is None:
+        unobs_value_var = unobserved_rv.type()
+        unobs_value_var.name = unobs_name
+    else:
+        unobs_value_var = unobs_transform.forward(unobserved_rv, *unobserved_rv.owner.inputs).type()
+        unobs_value_var.name = get_transformed_name(unobs_name, unobs_transform)
+        unobs_value_var.tag.transform = unobs_transform
+    return unobs_value_var
+
+
 def observe(
-    model: Model, vars_to_observations: Mapping[Union["str", TensorVariable], Any]
+    model: Model,
+    vars_to_observations: Mapping[Union["str", TensorVariable], Any],
+    *,
+    impute_missing: bool = False,
+    missing_masks: Mapping[Union["str", TensorVariable], Any] | None = None,
 ) -> Model:
     """Convert free RVs or Deterministics to observed RVs.
 
@@ -54,7 +88,16 @@ def observe(
     vars_to_observations: Dict of variable or name to TensorLike
         Dictionary that maps model variables (or names) to observed values.
         Observed values must have a shape and data type that is compatible
-        with the original model variable.
+        with the original model variable. Values may also be wrapped with
+        :func:`pymc.impute_nan` to explicitly impute missing entries.
+    impute_missing: bool, default False
+        If True, automatically infer missingness masks from ``NaN`` / null /
+        ``MaskedArray`` entries in ``vars_to_observations`` and split partially
+        observed variables into observed and unobserved components.
+    missing_masks: Mapping of variable or name to boolean mask, optional
+        Optional explicit boolean masks (``True`` indicates missing entries) for
+        variables in ``vars_to_observations``. Useful for discrete variables or
+        mutable ``Data`` containers without ``NaN`` casting.
 
     Returns
     -------
@@ -97,6 +140,17 @@ def observe(
         model[var] if isinstance(var, str) else var: obs
         for var, obs in vars_to_observations.items()
     }
+    normalized_masks = (
+        {model[var] if isinstance(var, str) else var: mask for var, mask in missing_masks.items()}
+        if missing_masks is not None
+        else {}
+    )
+
+    if extra_masks := (set(normalized_masks) - set(vars_to_observations)):
+        raise ValueError(
+            "All keys in `missing_masks` must also be present in `vars_to_observations`. "
+            f"Unexpected keys: {[getattr(v, 'name', v) for v in extra_masks]}"
+        )
 
     valid_model_vars = set(model.basic_RVs + model.deterministics)
     if any(var not in valid_model_vars for var in vars_to_observations):
@@ -105,8 +159,27 @@ def observe(
     fgraph, memo = fgraph_from_model(model)
 
     replacements = {}
-    for var, obs in vars_to_observations.items():
-        model_var = memo[var]
+    for orig_var, obs in vars_to_observations.items():
+        if isinstance(obs, ImputedData):
+            if orig_var in normalized_masks and obs.mask is not None:
+                raise ValueError(
+                    f"Duplicate missing mask provided for `{orig_var.name}` via both "
+                    "`pm.impute_nan(..., mask=...)` and `missing_masks`."
+                )
+            raw_obs = obs.data
+            raw_mask = normalized_masks.get(orig_var, obs.mask)
+            is_imputed = True
+        else:
+            raw_obs = obs
+            raw_mask = normalized_masks.get(orig_var)
+            is_imputed = bool(impute_missing) or (orig_var in normalized_masks)
+
+        if isinstance(raw_obs, Variable) and raw_obs in memo:
+            raw_obs = memo[raw_obs]
+        if isinstance(raw_mask, Variable) and raw_mask in memo:
+            raw_mask = memo[raw_mask]
+
+        model_var = memo[orig_var]
 
         # Just a sanity check
         assert isinstance(model_var.owner.op, ModelValuedVar | ModelDeterministic)
@@ -114,8 +187,140 @@ def observe(
 
         var = model_var.owner.inputs[0]
         op = model_var.owner.op
-        model_obs_rv = model_observed_rv(var, var.type.filter_variable(obs), op.name, *op.dims)
-        replacements[model_var] = model_obs_rv
+
+        if not is_imputed:
+            _assert_no_missing_observed(raw_obs, name=op.name)
+            model_obs_rv = model_observed_rv(
+                var, var.type.filter_variable(raw_obs), op.name, *op.dims
+            )
+            replacements[model_var] = model_obs_rv
+            continue
+
+        is_xtensor_var = False
+        if "pytensor.xtensor" in sys.modules:
+            from pytensor.xtensor.type import XTensorVariable
+
+            is_xtensor_var = isinstance(var, XTensorVariable)
+
+        if is_xtensor_var:
+            from pymc.dims.distributions.core import (
+                _dim_transform_to_tensor_transform,
+                prepare_partial_observed_xtensor_rv,
+            )
+            from pymc.dims.distributions.transforms import DimTransform
+
+            did_split, result, meta = prepare_partial_observed_xtensor_rv(
+                var,
+                raw_obs,
+                raw_mask,
+                model_dim_lengths=fgraph._dim_lengths,  # type: ignore[attr-defined]
+            )
+            if not did_split:
+                replacements[model_var] = model_observed_rv(
+                    var, var.type.filter_variable(result), op.name, *op.dims
+                )
+                continue
+
+            observed_rv, observed_data_var, unobserved_rv = result
+            if isinstance(op, ModelFreeRV):
+                if op.transform is None:
+                    unobs_transform = None
+                elif isinstance(op.transform, DimTransform):
+                    unobs_transform = (
+                        _default_transform(unobserved_rv.owner.op, unobserved_rv)
+                        if unobserved_rv.owner is not None
+                        else None
+                    )
+                    if unobs_transform is None:
+                        unobs_transform = _dim_transform_to_tensor_transform(op.transform)
+                else:
+                    unobs_transform = op.transform
+            else:
+                unobs_transform = (
+                    _default_transform(unobserved_rv.owner.op, unobserved_rv)
+                    if unobserved_rv.owner is not None
+                    else None
+                )
+
+            unobs_name = f"{op.name}_unobserved"
+            unobs_value_var = _build_unobserved_value_var(
+                unobserved_rv, unobs_name, unobs_transform
+            )
+
+            m_obs_rv = model_observed_rv(observed_rv, observed_data_var, f"{op.name}_observed")
+            m_unobs_rv = model_free_rv(unobserved_rv, unobs_value_var, unobs_transform, unobs_name)
+            joined_xt = meta["build_joined_xtensor"](m_obs_rv, m_unobs_rv)
+            replacements[model_var] = model_deterministic(joined_xt, op.name, *op.dims)
+        else:
+            obs_data_or_var, mask = _resolve_regular_imputed_data(
+                ImputedData(data=raw_obs, mask=raw_mask), var
+            )
+            if mask is None:
+                replacements[model_var] = model_observed_rv(
+                    var, var.type.filter_variable(obs_data_or_var), op.name, *op.dims
+                )
+                continue
+
+            (
+                (observed_rv, observed_mask),
+                (unobserved_rv, unobserved_mask),
+                _,
+            ) = create_partial_observed_rv(var, mask)
+            observed_data_var = _slice_observed_values(
+                obs_data_or_var, observed_mask, var.type.dtype
+            )
+
+            if isinstance(op, ModelFreeRV):
+                if op.transform is None:
+                    unobs_transform = None
+                else:
+                    unobs_transform = (
+                        _default_transform(unobserved_rv.owner.op, unobserved_rv)
+                        if unobserved_rv.owner is not None
+                        else None
+                    )
+                    if (
+                        unobs_transform is None
+                        and unobserved_rv.owner is not None
+                        and (
+                            unobserved_rv.owner.op is var.owner.op
+                            if var.owner is not None
+                            else False
+                        )
+                    ):
+                        unobs_transform = op.transform
+            else:
+                unobs_transform = (
+                    _default_transform(unobserved_rv.owner.op, unobserved_rv)
+                    if unobserved_rv.owner is not None
+                    else None
+                )
+
+            unobs_name = f"{op.name}_unobserved"
+            unobs_value_var = _build_unobserved_value_var(
+                unobserved_rv, unobs_name, unobs_transform
+            )
+
+            m_obs_rv = model_observed_rv(observed_rv, observed_data_var, f"{op.name}_observed")
+            m_unobs_rv = model_free_rv(unobserved_rv, unobs_value_var, unobs_transform, unobs_name)
+            try:
+                [rv_shape] = constant_fold([var.shape], raise_not_constant=True)
+            except NotConstantValueError:
+                if (
+                    op.dims
+                    and len(op.dims) == var.ndim
+                    and all(
+                        d in fgraph._dim_lengths
+                        for d in op.dims  # type: ignore[attr-defined]
+                    )
+                ):
+                    rv_shape = tuple(fgraph._dim_lengths[d] for d in op.dims)  # type: ignore[attr-defined]
+                else:
+                    rv_shape = pt.as_tensor(obs_data_or_var).shape
+            joined_rv = pt.empty(rv_shape, dtype=var.type.dtype)
+            joined_rv = pt.set_subtensor(joined_rv[unobserved_mask], m_unobs_rv)
+            joined_rv = pt.set_subtensor(joined_rv[observed_mask], m_obs_rv)
+            replacements[model_var] = model_deterministic(joined_rv, op.name, *op.dims)
 
     toposort_replace(fgraph, tuple(replacements.items()))
 
