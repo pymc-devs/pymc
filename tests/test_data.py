@@ -425,6 +425,22 @@ class TestData:
             # polars has no index: dims are registered without coordinate values
             assert pmodel.dim_lengths["rows"].eval() == 3
 
+    def test_infer_dims_and_coords_deprecated_xarray(self):
+        xr = pytest.importorskip("xarray")
+        data = xr.DataArray(
+            [[1, 2, 3], [4, 5, 6]],
+            dims=("y", "x"),
+            coords={"y": ["a", "b"], "x": [10, 20, 30]},
+        )
+        with (
+            pm.Model() as pmodel,
+            pytest.warns(FutureWarning, match="infer_dims_and_coords"),
+        ):
+            pm.Data("observations", data, dims=("y", "x"), infer_dims_and_coords=True)
+        assert pmodel.named_vars_to_dims == {"observations": ("y", "x")}
+        assert pmodel.coords["y"] == ("a", "b")
+        assert pmodel.coords["x"] == (10, 20, 30)
+
     def test_data_kwargs(self):
         strict_value = True
         allow_downcast_value = False
