@@ -19,6 +19,8 @@ from pytensor.tensor.type import tensor
 from pymc.distributions import MatrixNormal, MvNormal, Normal
 from pymc.logprob.basic import logp
 
+pytestmark = pytest.mark.filterwarnings("error")
+
 
 @pytest.mark.parametrize("univariate", [True, False])
 @pytest.mark.parametrize("batch_shape", [(), (3,)])
