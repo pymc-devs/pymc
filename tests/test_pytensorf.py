@@ -54,6 +54,7 @@ from pymc.pytensorf import (
 from pymc.vartypes import int_types
 
 
+@pytest.mark.parametrize("library", ["pandas", "polars"])
 @pytest.mark.parametrize(
     argnames="np_array",
     argvalues=[
@@ -62,18 +63,28 @@ from pymc.vartypes import int_types
         np.ones(shape=(10, 1)),
     ],
 )
-def test_pd_dataframe_as_tensor_variable(np_array: np.ndarray) -> None:
-    df = pd.DataFrame(np_array)
+def test_dataframe_as_tensor_variable(library: str, np_array: np.ndarray) -> None:
+    lib = pytest.importorskip(library)
+    df = lib.DataFrame(np_array)
     np.testing.assert_array_equal(pt.as_tensor_variable(df).eval(), np_array)
 
 
+@pytest.mark.parametrize("library", ["pandas", "polars"])
 @pytest.mark.parametrize(
     argnames="np_array",
     argvalues=[np.array([1.0, 2.0, -1.0]), np.ones(shape=4), np.zeros(shape=10), [1, 2, 3, 4]],
 )
-def test_pd_series_as_tensor_variable(np_array: np.ndarray) -> None:
-    df = pd.Series(np_array)
-    np.testing.assert_array_equal(pt.as_tensor_variable(df).eval(), np_array)
+def test_series_as_tensor_variable(library: str, np_array: np.ndarray) -> None:
+    lib = pytest.importorskip(library)
+    series = lib.Series(np_array)
+    np.testing.assert_array_equal(pt.as_tensor_variable(series).eval(), np_array)
+
+
+def test_lazyframe_as_tensor_variable() -> None:
+    pl = pytest.importorskip("polars")
+    np_array = np.array([[1.0, 2.0], [3.0, 4.0]])
+    lazy = pl.DataFrame(np_array).lazy()
+    np.testing.assert_array_equal(pt.as_tensor_variable(lazy).eval(), np_array)
 
 
 def test_pd_as_tensor_variable_multiindex() -> None:
@@ -284,6 +295,63 @@ def test_pandas_to_array_pandas_index():
     result = convert_data(data)
     expected = np.array([1, 2, 3])
     np.testing.assert_array_equal(result, expected)
+
+
+class TestConvertDataNarwhals:
+    @pytest.mark.parametrize("input_dtype", ["int64", "float64"])
+    def test_polars(self, input_dtype):
+        pl = pytest.importorskip("polars")
+        dense_input = np.arange(9).reshape((3, 3)).astype(input_dtype)
+        missing_numpy_input = np.array([[np.nan, 1, np.nan], [3, np.nan, 5], [np.nan, 7, np.nan]])
+        masked_array_input = ma.array(dense_input, mask=(np.mod(dense_input, 2) == 0))
+
+        dense_output = convert_data(pl.DataFrame(dense_input))
+        assert isinstance(dense_output, np.ndarray)
+        assert not isinstance(dense_output, ma.MaskedArray)
+        assert dense_output.shape == dense_input.shape
+        npt.assert_allclose(dense_output, dense_input)
+
+        missing_output = convert_data(pl.DataFrame(missing_numpy_input))
+        assert isinstance(missing_output, ma.MaskedArray)
+        assert missing_output.shape == dense_input.shape
+        npt.assert_allclose(missing_output, masked_array_input)
+
+        series_output = convert_data(pl.Series(dense_input[0]))
+        assert isinstance(series_output, np.ndarray)
+        npt.assert_allclose(series_output, dense_input[0])
+
+    def test_polars_int_null(self):
+        pl = pytest.importorskip("polars")
+        # polars widens int + null to float NaN; the mask must still mark the null
+        result = convert_data(pl.Series([1, None, 3]))
+        np.testing.assert_array_equal(result.mask, [False, True, False])
+
+    def test_polars_float_null_and_nan(self):
+        pl = pytest.importorskip("polars")
+        result = convert_data(pl.Series([1.0, None, np.nan]))
+        np.testing.assert_array_equal(result.mask, [False, True, True])
+
+    def test_polars_mixed_frame(self):
+        pl = pytest.importorskip("polars")
+        # fill_nan raises on string columns, so it must only be applied to float ones
+        df = pl.DataFrame({"f": [1.0, None, np.nan], "s": ["a", None, "c"], "i": [1, 2, 3]})
+        _, mask = pm.pytensorf._narwhals_to_numpy(df)
+        np.testing.assert_array_equal(
+            mask, [[False, False, False], [True, True, False], [True, False, False]]
+        )
+
+    def test_pandas_nullable_int(self):
+        result = convert_data(pd.Series([1, None, 3], dtype="Int64"))
+        np.testing.assert_array_equal(result.mask, [False, True, False])
+
+    def test_pandas_string(self):
+        result = convert_data(pd.Series(["a", None]))
+        np.testing.assert_array_equal(result.mask, [False, True])
+
+    def test_xarray(self):
+        xr = pytest.importorskip("xarray")
+        result = convert_data(xr.DataArray([1.0, np.nan, 3.0]))
+        np.testing.assert_array_equal(result.mask, [False, True, False])
 
 
 class TestCompile:

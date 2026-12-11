@@ -377,7 +377,8 @@ class TestData:
             name="sales",
         )
         with pm.Model() as pmodel:
-            pm.Data("sales", ser_sales, dims="date", infer_dims_and_coords=True)
+            with pytest.warns(FutureWarning, match="infer_dims_and_coords"):
+                pm.Data("sales", ser_sales, dims="date", infer_dims_and_coords=True)
 
         assert "date" in pmodel.coords
         assert len(pmodel.coords["date"]) == 22
@@ -395,7 +396,10 @@ class TestData:
 
         # infer coordinates from index and columns of the DataFrame
         with pm.Model() as pmodel:
-            pm.Data("observations", df_data, dims=("rows", "columns"), infer_dims_and_coords=True)
+            with pytest.warns(FutureWarning, match="infer_dims_and_coords"):
+                pm.Data(
+                    "observations", df_data, dims=("rows", "columns"), infer_dims_and_coords=True
+                )
 
         assert "rows" in pmodel.coords
         assert "columns" in pmodel.coords
@@ -405,12 +409,23 @@ class TestData:
         xr = pytest.importorskip("xarray")
         data = xr.DataArray([[1, 2, 3], [4, 5, 6]], dims=("y", "x"))
         with pm.Model() as pmodel:
-            pm.Data("observations", data, dims=("x", "y"), infer_dims_and_coords=True)
+            with pytest.warns(FutureWarning, match="infer_dims_and_coords"):
+                pm.Data("observations", data, dims=("x", "y"), infer_dims_and_coords=True)
         assert "x" in pmodel.coords
         assert "y" in pmodel.coords
         assert pmodel.named_vars_to_dims == {"observations": ("x", "y")}
         assert tuple(pmodel.coords["x"]) == tuple(data.coords["x"].to_numpy())
         assert tuple(pmodel.coords["y"]) == tuple(data.coords["y"].to_numpy())
+
+    def test_implicit_coords_polars(self):
+        pl = pytest.importorskip("polars")
+        df = pl.DataFrame({"a": [1.0, 2.0, 3.0], "b": [4.0, 5.0, 6.0]})
+        with pm.Model() as pmodel:
+            with pytest.warns(FutureWarning, match="infer_dims_and_coords"):
+                pm.Data("x", df, dims=("rows", "cols"), infer_dims_and_coords=True)
+        # polars has no index: dims are registered without coordinate values
+        assert pmodel.named_vars_to_dims == {"x": ("rows", "cols")}
+        assert pmodel.dim_lengths["rows"].eval() == 3
 
     def test_data_kwargs(self):
         strict_value = True
@@ -432,6 +447,47 @@ class TestData:
                 match="Masked arrays or arrays with `nan` entries are not supported.",
             ):
                 pm.Data("x", [0, 1, np.nan, 2])
+
+    @pytest.mark.parametrize("library", ["pandas", "polars"])
+    def test_dataframe_input(self, library):
+        lib = pytest.importorskip(library)
+        expected = np.arange(6.0).reshape(3, 2)
+        with pm.Model() as pmodel:
+            x = pm.Data("x", lib.DataFrame(expected))
+        np.testing.assert_array_equal(x.get_value(), expected)
+        assert pmodel.coords == {}
+
+    @pytest.mark.parametrize("library", ["pandas", "polars"])
+    def test_series_input(self, library):
+        lib = pytest.importorskip(library)
+        expected = np.array([1.0, 2.0, 3.0])
+        with pm.Model() as pmodel:
+            x = pm.Data("x", lib.Series(expected))
+        np.testing.assert_array_equal(x.get_value(), expected)
+        assert pmodel.coords == {}
+
+    def test_lazyframe_input(self):
+        pl = pytest.importorskip("polars")
+        expected = np.arange(6.0).reshape(3, 2)
+        with pm.Model():
+            x = pm.Data("x", pl.DataFrame(expected).lazy())
+        np.testing.assert_array_equal(x.get_value(), expected)
+
+    def test_set_data_polars(self):
+        pl = pytest.importorskip("polars")
+        with pm.Model():
+            x = pm.Data("x", [1.0, 2.0])
+            pm.set_data({"x": pl.Series([3.0, 4.0, 5.0])})
+        np.testing.assert_array_equal(x.get_value(), [3.0, 4.0, 5.0])
+
+    def test_polars_null_error(self):
+        pl = pytest.importorskip("polars")
+        with pm.Model():
+            with pytest.raises(
+                NotImplementedError,
+                match="Masked arrays or arrays with `nan` entries are not supported.",
+            ):
+                pm.Data("x", pl.Series([0, 1, None, 2]))
 
 
 def test_data_naming():
