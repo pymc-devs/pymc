@@ -164,12 +164,12 @@ class Simulator(Distribution):
             elif distance == "laplace":
                 distance = laplace
             elif distance == "kullback_leibler":
-                raise NotImplementedError("KL not refactored yet")
-                # TODO: Wrap KL in pytensor OP
-                # distance = KullbackLeibler(observed)
-                # if sum_stat != "identity":
-                #     _log.info(f"Automatically setting sum_stat to identity as expected by {distance}")
-                #     sum_stat = "identity"
+                distance = kullback_leibler
+                if sum_stat != "identity":
+                    _log.info(
+                        f"Automatically setting sum_stat to identity as expected by {distance}"
+                    )
+                    sum_stat = "identity"
             elif callable(distance):
                 distance = create_distance_op_from_fn(distance)
             else:
@@ -298,28 +298,24 @@ def laplace(epsilon, obs_data, sim_data):
     return -pt.abs((obs_data - sim_data) / epsilon)
 
 
-class KullbackLeibler:
-    """Approximate Kullback-Leibler."""
+def kullback_leibler(epsilon, obs_data, sim_data):
+    """Approximate Kullback-Leibler divergence, based on nearest neighbor distances."""
+    if obs_data.ndim == 1:
+        obs_data = obs_data[:, None]
+    if sim_data.ndim == 1:
+        sim_data = sim_data[:, None]
+    n, d = obs_data.shape
+    m = sim_data.shape[0]
 
-    def __init__(self, obs_data):
-        from scipy.spatial import cKDTree
+    def pairwise_distance(x, y):
+        return pt.sqrt(pt.sum((x[:, None, :] - y[None, :, :]) ** 2, axis=-1))
 
-        if obs_data.ndim == 1:
-            obs_data = obs_data[:, None]
-        n, d = obs_data.shape
-        rho_d, _ = cKDTree(obs_data).query(obs_data, 2)
-        self.rho_d = rho_d[:, 1]
-        self.d_n = d / n
-        self.log_r = np.log(n / (n - 1))
-        self.obs_data = obs_data
-
-    def __call__(self, epsilon, obs_data, sim_data):
-        from scipy.spatial import cKDTree
-
-        if sim_data.ndim == 1:
-            sim_data = sim_data[:, None]
-        nu_d, _ = cKDTree(sim_data).query(self.obs_data, 1)
-        return self.d_n * np.sum(-np.log(nu_d / self.rho_d) / epsilon) + self.log_r
+    # Distance from each observed point to its nearest observed neighbor (other than itself)
+    rho_d = pt.min(pt.fill_diagonal(pairwise_distance(obs_data, obs_data), np.inf), axis=1)
+    # Distance from each observed point to its nearest simulated point
+    nu_d = pt.min(pairwise_distance(obs_data, sim_data), axis=1)
+    kl = (d / n) * pt.sum(-pt.log(nu_d / rho_d) / epsilon) + pt.log(m / (n - 1))
+    return kl.astype(obs_data.dtype)
 
 
 def create_sum_stat_op_from_fn(fn):
