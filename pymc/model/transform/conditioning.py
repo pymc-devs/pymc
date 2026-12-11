@@ -43,8 +43,22 @@ from pymc.pytensorf import replace_vars_in_graphs, rvs_in_graph, toposort_replac
 from pymc.util import get_transformed_name, get_untransformed_name
 
 
+def _set_coords(model: Model, coords: Mapping[str, Sequence] | None) -> Model:
+    """Resize dims of a transformed model to new coordinate values."""
+    coords = coords or {}
+    unknown = [name for name in coords if name not in model.coords]
+    if unknown:
+        raise ValueError(f"coords has dimensions that are not in the model: {unknown}")
+    for name, values in coords.items():
+        model.set_dim(name, len(values), coord_values=values)
+    return model
+
+
 def observe(
-    model: Model, vars_to_observations: Mapping[Union["str", TensorVariable], Any]
+    model: Model,
+    vars_to_observations: Mapping[Union["str", TensorVariable], Any],
+    *,
+    coords: Mapping[str, Sequence] | None = None,
 ) -> Model:
     """Convert free RVs or Deterministics to observed RVs.
 
@@ -55,6 +69,10 @@ def observe(
         Dictionary that maps model variables (or names) to observed values.
         Observed values must have a shape and data type that is compatible
         with the original model variable.
+    coords: Dict of dimension name to coordinate values, optional
+        New coordinate values for dimensions of the model. Each dimension is resized
+        to the length of its new values, which allows observations whose length along
+        a dimension differs from the original model.
 
     Returns
     -------
@@ -119,7 +137,7 @@ def observe(
 
     toposort_replace(fgraph, tuple(replacements.items()))
 
-    return model_from_fgraph(fgraph, mutate_fgraph=True)
+    return _set_coords(model_from_fgraph(fgraph, mutate_fgraph=True), coords)
 
 
 def do(
@@ -128,6 +146,7 @@ def do(
     *,
     make_interventions_shared: bool = True,
     prune_vars: bool = False,
+    coords: Mapping[str, Sequence] | None = None,
 ) -> Model:
     """Replace model variables by intervention variables.
 
@@ -146,6 +165,10 @@ def do(
     prune_vars: bool, defaults to False
         Whether to prune model variables that are not connected to any observed variables,
         after the interventions.
+    coords: Dict of dimension name to coordinate values, optional
+        New coordinate values for dimensions of the model. Each dimension is resized
+        to the length of its new values, which allows interventions whose length along
+        a dimension differs from the original model.
 
     Returns
     -------
@@ -170,6 +193,22 @@ def do(
         # Replace `y` by a constant `100.0`
         with pm.do(m, {y: 100.0}) as m_do:
             idata_do = pm.sample_posterior_predictive(idata_m, var_names="z")
+
+    An intervention can change the length of a dimension when ``coords`` gives the new
+    coordinate values. Every variable along that dimension is resized with it.
+
+    .. code-block:: python
+
+        import pymc as pm
+
+        with pm.Model(coords={"city": ["A", "B"]}) as m:
+            effect = pm.Normal("effect", dims="city")
+            noise = pm.Normal("noise", dims="city")
+            y = pm.Deterministic("y", effect + noise, dims="city")
+
+        new_cities = ["A", "B", "C"]
+        with pm.do(m, {effect: [0.0, 1.0, 2.0]}, coords={"city": new_cities}):
+            idata = pm.sample_prior_predictive(var_names=["y"])
 
     """
     do_mapping = {}
@@ -226,8 +265,8 @@ def do(
 
     model = model_from_fgraph(fgraph, mutate_fgraph=True)
     if prune_vars:
-        return prune_vars_detached_from_observed(model)
-    return model
+        model = prune_vars_detached_from_observed(model)
+    return _set_coords(model, coords)
 
 
 def change_value_transforms(

@@ -136,6 +136,35 @@ def test_observe_dims():
     assert m_new.named_vars_to_dims == m_old.named_vars_to_dims
 
 
+def test_observe_coords():
+    # https://github.com/pymc-devs/pymc/issues/7549
+    with pm.Model(coords={"test_dim": range(5)}) as m_old:
+        mu = pm.Normal("mu", dims="test_dim")
+        x = pm.Normal("x", mu, dims="test_dim")
+
+    obs = np.array([0.1, -0.2, 0.3], dtype=config.floatX)
+    m_new = observe(m_old, {x: obs}, coords={"test_dim": ["a", "b", "c"]})
+
+    assert m_new.coords["test_dim"] == ("a", "b", "c")
+    assert m_new.dim_lengths["test_dim"].eval() == 3
+    # mu is resized along with the observations, so the model has a finite density
+    ip = m_new.initial_point()
+    assert ip["mu"].shape == (3,)
+    assert np.isfinite(m_new.compile_logp()(ip))
+
+    assert m_old.coords["test_dim"] == tuple(range(5))
+    assert m_old.dim_lengths["test_dim"].eval() == 5
+
+
+@pytest.mark.parametrize("transform", (observe, do))
+def test_coords_unknown_dim_raises(transform):
+    with pm.Model(coords={"city": range(2)}) as m:
+        x = pm.Normal("x", dims="city")
+
+    with pytest.raises(ValueError, match="not in the model: \\['citi'\\]"):
+        transform(m, {x: np.zeros(2, dtype=config.floatX)}, coords={"citi": range(2)})
+
+
 def test_do():
     rng = np.random.default_rng(seed=435)
     with pm.Model() as m_old:
@@ -239,6 +268,30 @@ def test_do_dims():
     )
     assert do_m.named_vars_to_dims["y"] == ("test_dim",)
     assert do_m.named_vars_to_dims == m.named_vars_to_dims
+
+
+@pytest.mark.parametrize("prune", (False, True))
+def test_do_coords(prune):
+    # https://github.com/pymc-devs/pymc/issues/7549
+    with pm.Model(coords={"A": range(2)}) as m:
+        a = pm.Normal("a", dims="A")
+        c = pm.Normal("c", dims="A")
+        b = pm.Deterministic("b", a + c, dims="A")
+        pm.Normal("obs", b.sum(), observed=0.0)
+
+    new_a = np.arange(5, dtype=config.floatX)
+    with do(m, {a: new_a}, coords={"A": range(10, 15)}, prune_vars=prune) as do_m:
+        idata = pm.sample_prior_predictive(draws=3, var_names=["b", "c"], random_seed=1)
+
+    assert do_m.coords["A"] == tuple(range(10, 15))
+    np.testing.assert_array_equal(idata.prior["b"].coords["A"], range(10, 15))
+    assert idata.prior["c"].shape == (1, 3, 5)
+    np.testing.assert_allclose(
+        idata.prior["b"] - idata.prior["c"], np.broadcast_to(new_a, (1, 3, 5))
+    )
+
+    assert m.coords["A"] == (0, 1)
+    assert m.dim_lengths["A"].eval() == 2
 
 
 @pytest.mark.parametrize("prune", (False, True))
