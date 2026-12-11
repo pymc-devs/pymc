@@ -1921,8 +1921,7 @@ class StudentT(Continuous):
     @classmethod
     def dist(cls, nu, mu=0, *, sigma=None, lam=None, **kwargs):
         nu = pt.as_tensor_variable(nu)
-        lam, sigma = get_tau_sigma(tau=lam, sigma=sigma)
-        sigma = pt.as_tensor_variable(sigma)
+        _, sigma = get_tau_sigma(tau=lam, sigma=sigma)
 
         return super().dist([nu, mu, sigma], **kwargs)
 
@@ -1933,25 +1932,24 @@ class StudentT(Continuous):
         return mu
 
     def logp(value, nu, mu, sigma):
-        lam, _ = get_tau_sigma(sigma=sigma)
+        standardized = (value - mu) / sigma
 
         res = (
             gammaln((nu + 1.0) / 2.0)
-            + 0.5 * pt.log(lam / (nu * np.pi))
             - gammaln(nu / 2.0)
-            - (nu + 1.0) / 2.0 * pt.log1p(lam * (value - mu) ** 2 / nu)
+            - 0.5 * pt.log(nu * np.pi)
+            - pt.log(sigma)
+            - (nu + 1.0) / 2.0 * pt.log1p(pt.sqr(standardized) / nu)
         )
 
         return check_parameters(
             res,
-            lam > 0,
+            sigma > 0,
             nu > 0,
-            msg="lam > 0, nu > 0",
+            msg="sigma > 0, nu > 0",
         )
 
     def logcdf(value, nu, mu, sigma):
-        _, sigma = get_tau_sigma(sigma=sigma)
-
         is_inf = pt.isinf(value)
         # Keep the unused beta-CDF branch finite, including its parameter gradients.
         safe_value = pt.switch(is_inf, mu, value)
