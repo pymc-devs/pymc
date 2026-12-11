@@ -22,6 +22,8 @@ import pymc as pm
 from pymc.logprob.basic import logp
 from pymc.logprob.utils import ParameterValueError
 
+pytestmark = pytest.mark.filterwarnings("error")
+
 
 def test_switch_non_overlapping_logp_matches_change_of_variables():
     scale = pt.scalar("scale")
