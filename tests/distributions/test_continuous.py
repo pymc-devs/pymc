@@ -556,6 +556,27 @@ class TestMatchesScipy:
             lambda value, nu, mu, sigma: st.t.logpdf(value, nu, mu, sigma),
         )
 
+    def test_studentt_large_sigma(self):
+        with pm.Model() as model:
+            log_sigma = pm.Flat("log_sigma")
+            pm.StudentT("y", nu=4, sigma=pt.exp(log_sigma), observed=pm.Data("obs", 1.0))
+
+        logp_fn = model.compile_logp()
+        dlogp_fn = model.compile_dlogp()
+
+        # At this scale the standardized residual is negligible, so only
+        # -log(sigma) contributes to the gradient with respect to log_sigma.
+        x = select_by_precision(float64=400.0, float32=60.0)
+        point = {"log_sigma": x}
+        npt.assert_allclose(
+            logp_fn(point),
+            st.t.logpdf(1.0, 4, scale=np.exp(x)),
+        )
+        npt.assert_allclose(
+            dlogp_fn(point),
+            [-1.0],
+        )
+
     def test_skewstudentt_logp(self):
         # NOTE: Test with less extreme positive numbers
         rplusnonzero = Domain([0, 0.01, 0.5, 2, 15, 69, np.inf])
