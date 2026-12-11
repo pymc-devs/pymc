@@ -20,12 +20,14 @@ import numpy as np
 import pytensor
 import pytensor.tensor as pt
 
-from pytensor.graph import node_rewriter
+from pytensor.graph import FunctionGraph, node_rewriter
 from pytensor.graph.basic import Variable
+from pytensor.graph.traversal import ancestors
 from pytensor.raise_op import Assert
 from pytensor.tensor import (
     TensorConstant,
     TensorVariable,
+    as_tensor_variable,
     gammaln,
     get_underlying_scalar_constant_value,
     sigmoid,
@@ -40,6 +42,7 @@ from pytensor.tensor.random.op import RandomVariable
 from pytensor.tensor.random.utils import (
     normalize_size_param,
 )
+from pytensor.tensor.rewriting.shape import ShapeFeature
 from pytensor.utils import lazy_scipy_module
 
 import pymc as pm
@@ -2594,6 +2597,65 @@ class ZeroSumNormalRV(SymbolicRandomVariable):
 
     name = "ZeroSumNormal"
     _print_name = ("ZeroSumNormal", "\\operatorname{ZeroSumNormal}")
+    _supports_partial_observed_batch = True
+
+    def _split_partial_observed_batch(
+        self,
+        rv: TensorVariable,
+        mask: np.ndarray | TensorVariable,
+        antimask: np.ndarray | TensorVariable,
+    ) -> tuple[TensorVariable, TensorVariable]:
+        """Split a batched ``ZeroSumNormalRV`` along batch dimensions only."""
+        rng, _, sigma, support_shape = rv.owner.inputs
+        ndim_supp = self.ndim_supp
+        batch_dims = rv.type.ndim - ndim_supp
+
+        sigma_aligned = (
+            pt.shape_padleft(sigma, rv.type.ndim - sigma.type.ndim)
+            if sigma.type.ndim < rv.type.ndim
+            else sigma
+        )
+        bcast_batch_dims = {
+            dim
+            for dim in range(batch_dims)
+            if sigma_aligned.type.broadcastable[dim] and not rv.type.broadcastable[dim]
+        }
+
+        def _split_one(idx, use_rng):
+            indexed_rv = rv[idx]
+            fg = FunctionGraph(outputs=[indexed_rv], clone=False, features=[ShapeFeature()])
+            out_shape = fg.shape_feature.shape_tuple(indexed_rv)
+            if out_shape is None or {indexed_rv, rv} & set(ancestors(out_shape)):
+                raise ValueError(
+                    "Unable to infer batch shape when splitting ZeroSumNormalRV with missing observations."
+                )
+            new_size = out_shape[: len(out_shape) - ndim_supp]
+
+            idx_tensor = as_tensor_variable(idx)
+            idx_ndim = idx_tensor.type.ndim
+            if idx_ndim == 0:
+                new_sigma = sigma
+            elif all(dim in bcast_batch_dims for dim in range(idx_ndim)):
+                new_sigma = sigma_aligned[(0,) * idx_ndim]
+            elif any(dim in bcast_batch_dims for dim in range(idx_ndim)):
+                int_indices = list(idx_tensor.nonzero())
+                for dim in range(idx_ndim):
+                    if dim in bcast_batch_dims:
+                        int_indices[dim] = 0
+                new_sigma = sigma_aligned[tuple(int_indices)]
+            else:
+                new_sigma = sigma_aligned[idx]
+
+            return self.rv_op(
+                sigma=new_sigma,
+                support_shape=support_shape,
+                size=new_size,
+                rng=use_rng,
+            )
+
+        unobserved_rv = _split_one(mask, rng)
+        observed_rv = _split_one(antimask, pt.random.shared_rng(seed=None))
+        return observed_rv, unobserved_rv
 
     @classmethod
     def rv_op(cls, sigma, support_shape, *, size=None, rng=None):

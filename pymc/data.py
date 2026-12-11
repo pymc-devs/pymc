@@ -18,7 +18,8 @@ import urllib.request
 
 from collections.abc import Sequence
 from copy import copy
-from typing import Union, cast
+from dataclasses import dataclass
+from typing import Any, Union, cast
 
 import numpy as np
 import pandas as pd
@@ -28,7 +29,7 @@ import xarray as xr
 
 from pytensor.compile.builders import OpFromGraph
 from pytensor.compile.sharedvalue import SharedVariable
-from pytensor.graph.basic import Variable
+from pytensor.graph.basic import Constant, Variable
 from pytensor.raise_op import Assert
 from pytensor.tensor.random.basic import IntegersRV
 from pytensor.tensor.variable import TensorConstant, TensorVariable
@@ -42,8 +43,10 @@ if typing.TYPE_CHECKING:
 
 __all__ = [
     "Data",
+    "ImputedData",
     "Minibatch",
     "get_data",
+    "impute_nan",
 ]
 BASE_URL = "https://raw.githubusercontent.com/pymc-devs/pymc-examples/main/examples/data/{filename}"
 
@@ -99,7 +102,97 @@ class MinibatchOp(OpFromGraph):
         return "Minibatch"
 
 
+@dataclass(frozen=True)
+class ImputedData:
+    """Container marking observed data for explicit missing-value imputation."""
+
+    data: Any
+    mask: Any | None = None
+
+    @property
+    def shape(self):
+        return np.shape(self.data) if not hasattr(self.data, "shape") else self.data.shape
+
+
+def impute_nan(data, *, mask=None) -> ImputedData:
+    """Mark observed data for explicit missing-value imputation.
+
+    Parameters
+    ----------
+    data : array_like, xarray.DataArray, numpy.ma.MaskedArray, or Data variable
+        Observed data array or ``Data`` / ``pymc.dims.Data`` container.
+    mask : array_like or Data variable of bool, optional
+        Boolean mask where ``True`` indicates missing (unobserved) entries and
+        ``False`` indicates observed entries. If ``None``, missingness is inferred
+        from ``NaN`` / null entries or ``MaskedArray.mask`` on static data.
+        Providing an explicit boolean ``mask`` is required when dynamically
+        controlling missingness on ``Data`` containers or when keeping integer
+        dtypes on discrete distributions without ``NaN`` upcasting.
+
+    Returns
+    -------
+    ImputedData
+        Explicit imputation wrapper recognized by ``observed=...`` and
+        :func:`pymc.observe`.
+
+    Examples
+    --------
+    .. code-block:: python
+
+        import numpy as np
+        import xarray as xr
+        import pymc as pm
+        import pymc.dims as pmd
+
+        Y = xr.DataArray([[1.0, 2.0], [np.nan, 3.0]], dims=("a", "b"))
+        with pm.Model(coords={"a": [0, 1], "b": [0, 1]}) as m:
+            a = pmd.Normal("a", 0, 1, dims="a")
+            pmd.Normal("obs", a, 1.0, observed=pm.impute_nan(Y), dims=("a", "b"))
+    """
+    if isinstance(data, ImputedData):
+        if mask is None:
+            return data
+        return ImputedData(data=data.data, mask=mask)
+    return ImputedData(data=data, mask=mask)
+
+
+def _assert_no_missing_observed(observed, *, name: str | None = None) -> None:
+    """Raise ValueError if observed data contains missing values without explicit imputation."""
+    has_missing = False
+    if isinstance(observed, xr.DataArray):
+        has_missing = bool(observed.isnull().any())
+    elif isinstance(observed, np.ma.MaskedArray):
+        has_missing = bool(np.ma.is_masked(observed) and np.any(observed.mask)) or (
+            np.issubdtype(observed.data.dtype, np.floating) and bool(np.isnan(observed.data).any())
+        )
+    elif isinstance(observed, Constant):
+        if np.issubdtype(observed.data.dtype, np.floating):
+            has_missing = bool(np.isnan(observed.data).any())
+    elif isinstance(observed, SharedVariable):
+        val = observed.get_value()
+        if np.issubdtype(val.dtype, np.floating):
+            has_missing = bool(np.isnan(val).any())
+    elif hasattr(observed, "isnull") and hasattr(observed, "to_numpy"):
+        nulls = observed.isnull()
+        has_missing = bool(nulls.to_numpy().any() if hasattr(nulls, "to_numpy") else np.any(nulls))
+    elif not isinstance(observed, Variable):
+        arr = np.asarray(observed)
+        if np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.complexfloating):
+            has_missing = bool(np.isnan(arr).any())
+
+    if has_missing:
+        var_label = f"`{name}`" if name else "this variable"
+        raise ValueError(
+            f"Observed data for {var_label} contains missing (NaN/masked) values. "
+            "Wrap the observed data with `pm.impute_nan(observed)` or pass "
+            "`impute_missing=True` / `missing_masks=...` to `pm.observe(...)`."
+        )
+
+
 def is_valid_observed(v) -> bool:
+    if isinstance(v, ImputedData):
+        return is_valid_observed(v.data) and (v.mask is None or is_valid_observed(v.mask))
+
     if not isinstance(v, Variable):
         # Non-symbolic constant
         return True

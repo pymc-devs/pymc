@@ -243,6 +243,8 @@ class SymbolicRandomVariable(MeasurableOp, RNGConsumerOp, OpFromGraph):
     If `False`, a logprob function must be dispatched directly to the subclass type.
     """
 
+    _supports_partial_observed_batch: bool = False
+
     _print_name: tuple[str, str] = ("Unknown", "\\operatorname{Unknown}")
     """Tuple of (name, latex name) used for for pretty-printing variables of this type"""
 
@@ -529,6 +531,7 @@ class Distribution(metaclass=DistributionMeta):
         rv : TensorVariable
             The created random variable tensor, registered in the Model.
         """
+        from pymc.data import ImputedData
         from pymc.model.core import Model
 
         try:
@@ -554,7 +557,10 @@ class Distribution(metaclass=DistributionMeta):
             if dims is not None:
                 kwargs["shape"] = shape_from_dims(dims, model)
             elif observed is not None:
-                kwargs["shape"] = tuple(observed.shape)
+                obs_for_shape = observed.data if isinstance(observed, ImputedData) else observed
+                if not hasattr(obs_for_shape, "shape"):
+                    obs_for_shape = convert_observed_data(obs_for_shape)
+                kwargs["shape"] = tuple(obs_for_shape.shape)
 
         rv_out = cls.dist(*args, **kwargs)
 
@@ -829,13 +835,18 @@ def create_partial_observed_rv(
     antimask = ~mask
 
     can_rewrite = False
-    # Only pure RVs can be rewritten
-    if isinstance(rv.owner.op, RandomVariable):
+    is_random_variable = rv.owner is not None and isinstance(rv.owner.op, RandomVariable)
+    supports_batch_rewrite = is_random_variable or (
+        rv.owner is not None
+        and isinstance(rv.owner.op, SymbolicRandomVariable)
+        and rv.owner.op._supports_partial_observed_batch
+    )
+    if supports_batch_rewrite:
         ndim_supp = rv.owner.op.ndim_supp
 
         # All univariate RVs can be rewritten
         if ndim_supp == 0:
-            can_rewrite = True
+            can_rewrite = is_random_variable
 
         # Multivariate RVs can be rewritten if masking does not split within support dimensions
         else:
@@ -848,7 +859,7 @@ def create_partial_observed_rv(
 
             # Try to handle special case where mask is constant across support dimensions,
             # TODO: This could be done by the rewrite itself
-            elif constant_mask is not None:
+            elif batch_dims > 0 and constant_mask is not None:
                 # We check if a constant_mask that only keeps the first entry of each support dim
                 # is equivalent to the original one after re-expanding.
                 trimmed_mask = constant_mask[(...,) + (0,) * ndim_supp]
@@ -862,23 +873,30 @@ def create_partial_observed_rv(
                     can_rewrite = True
 
     if can_rewrite:
-        masked_rv = rv[mask]
-        fgraph = FunctionGraph(outputs=[masked_rv], clone=False, features=[ShapeFeature()])
-        unobserved_rv = local_subtensor_rv_lift.transform(fgraph, masked_rv.owner)[masked_rv]
+        if is_random_variable:
+            masked_rv = rv[mask]
+            fgraph = FunctionGraph(outputs=[masked_rv], clone=False, features=[ShapeFeature()])
+            unobserved_rv = local_subtensor_rv_lift.transform(fgraph, masked_rv.owner)[masked_rv]
 
-        antimasked_rv = rv[antimask]
-        fgraph = FunctionGraph(outputs=[antimasked_rv], clone=False, features=[ShapeFeature()])
-        observed_rv = local_subtensor_rv_lift.transform(fgraph, antimasked_rv.owner)[antimasked_rv]
+            antimasked_rv = rv[antimask]
+            fgraph = FunctionGraph(outputs=[antimasked_rv], clone=False, features=[ShapeFeature()])
+            observed_rv = local_subtensor_rv_lift.transform(fgraph, antimasked_rv.owner)[
+                antimasked_rv
+            ]
 
-        # Make a clone of the observedRV, with a distinct rng so that observed and
-        # unobserved are never treated as equivalent (and mergeable) nodes by pytensor.
-        _, size, *inps = observed_rv.owner.inputs
-        _, observed_rv = observed_rv.owner.op(
-            *inps,
-            size=size,
-            rng=pt.random.shared_rng(seed=None),
-            return_next_rng=True,
-        )
+            # Make a clone of the observedRV, with a distinct rng so that observed and
+            # unobserved are never treated as equivalent (and mergeable) nodes by pytensor.
+            _, size, *inps = observed_rv.owner.inputs
+            _, observed_rv = observed_rv.owner.op(
+                *inps,
+                size=size,
+                rng=pt.random.shared_rng(seed=None),
+                return_next_rng=True,
+            )
+        else:
+            observed_rv, unobserved_rv = rv.owner.op._split_partial_observed_batch(
+                rv, mask, antimask
+            )
 
     # For all other cases use the more general PartialObservedRV
     else:
@@ -887,10 +905,11 @@ def create_partial_observed_rv(
         dist_, mask_ = rv.type(), as_tensor_variable(mask).type()
         observed_rv_, unobserved_rv_ = dist_[~mask_], dist_[mask_]
 
+        ndim_supp = getattr(rv.owner.op, "ndim_supp", 0) if rv.owner is not None else 0
         observed_rv, unobserved_rv = PartialObservedRV(
             inputs=[dist_, mask_],
             outputs=[observed_rv_, unobserved_rv_],
-            ndim_supp=rv.owner.op.ndim_supp,
+            ndim_supp=ndim_supp,
         )(rv, mask)
 
     [rv_shape] = constant_fold([rv.shape], raise_not_constant=False)

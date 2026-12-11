@@ -213,6 +213,18 @@ class TestExtractObsData:
         with pytest.raises(TypeError, match="Data cannot be extracted from"):
             extract_obs_data(target)
 
+    def test_xtensor_shared_subtensor(self):
+        from pytensor.xtensor.type import xtensor_shared
+
+        data = np.array([[1, 2], [-1, 3]], dtype=np.int64)
+        mask = np.array([[False, False], [True, False]], dtype=bool)
+        x_shared = xtensor_shared(data, dims=("a", "b"), name="x")
+        sliced = x_shared.values[~mask]
+
+        res = extract_obs_data(sliced)
+        assert isinstance(res, np.ndarray)
+        np.testing.assert_array_equal(res, np.array([1, 2, 3], dtype=np.int64))
+
 
 @pytest.mark.parametrize("input_dtype", ["int32", "int64", "float32", "float64"])
 def test_convert_data(input_dtype):

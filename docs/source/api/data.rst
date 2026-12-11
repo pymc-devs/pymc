@@ -8,4 +8,6 @@ Data
 
    Data
    get_data
+   ImputedData
+   impute_nan
    Minibatch
