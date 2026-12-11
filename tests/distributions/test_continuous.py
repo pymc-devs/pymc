@@ -1033,6 +1033,15 @@ class TestMatchesScipy:
             assert not np.isfinite(m.compile_logp()({"x": -1.0}))
             assert not np.isfinite(m.compile_logp()({"x": 11.0}))
 
+    def test_interpolated_list_inputs(self):
+        x_points = [0.0, 1.0, 2.0]
+        pdf_points = [1.0, 2.0, 1.0]
+        from_lists = pm.Interpolated.dist(x_points, pdf_points)
+        from_arrays = pm.Interpolated.dist(np.array(x_points), np.array(pdf_points))
+        np.testing.assert_allclose(
+            pm.logp(from_lists, 0.5).eval(), pm.logp(from_arrays, 0.5).eval()
+        )
+
     def test_truncated_normal_logcdf_boundaries(self):
         value = pt.dvector("value")
         rv = pm.TruncatedNormal.dist(mu=0, sigma=1, lower=-1, upper=2)
