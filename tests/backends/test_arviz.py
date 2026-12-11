@@ -171,6 +171,28 @@ class TestDataPyMC:
         obs = inference_data.observed_data["obs"]
         assert inference_data.log_likelihood["obs"].shape == (chains, draws, *obs.shape)
 
+    def test_replace_predictions_in_separate_tree(self):
+        posterior = xarray.Dataset({"beta": (("chain", "draw"), [[1.0, 3.0]])})
+        original = xarray.DataTree.from_dict({"posterior": posterior})
+        with pm.Model():
+            price = pm.Data("price", 2.0)
+            beta = pm.Normal("beta")
+            pm.Deterministic("sales", price * beta)
+            kwargs = {"var_names": ["sales"], "predictions": True, "extend_inferencedata": True}
+            pm.sample_posterior_predictive(original, **kwargs)
+            before = original.copy(deep=True)
+
+            pm.set_data({"price": 10.0})
+            result = pm.sample_posterior_predictive(
+                original, idata_kwargs={"inplace": False}, **kwargs
+            )
+
+        assert result is not original
+        np.testing.assert_array_equal(result.predictions.sales, [[10.0, 30.0]])
+        assert result.predictions_constant_data.price.item() == 10.0
+        assert_equal(result.posterior, original.posterior)
+        xarray.testing.assert_identical(original, before)
+
     def test_predictions_to_idata(self, data, eight_schools_params):
         "Test that we can add predictions to a previously-existing xarray.DataTree."
         test_dict = {
@@ -200,6 +222,14 @@ class TestDataPyMC:
             assert (
                 len(ivalues["chain"]) == inference_data.posterior.sizes["chain"]
             )  # same chains as in posterior
+
+        # A trace can regenerate the fit groups, but the caller's original fit takes precedence.
+        inference_data.posterior.attrs["fit_id"] = "original"
+        with data.model:
+            copied = predictions_to_inference_data(
+                posterior_predictive, posterior_trace=data.obj, idata_orig=inference_data
+            )
+        xarray.testing.assert_identical(copied.posterior, inference_data.posterior)
 
     def test_predictions_to_idata_new(self, data, eight_schools_params):
         # check creating new
