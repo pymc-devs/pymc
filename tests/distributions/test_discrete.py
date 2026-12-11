@@ -25,7 +25,10 @@ import scipy.special as sp
 import scipy.stats as st
 
 from pytensor.compile.mode import Mode
+from pytensor.graph.traversal import ancestors
+from pytensor.scalar import Log
 from pytensor.tensor import TensorVariable
+from pytensor.tensor.elemwise import Elemwise
 
 import pymc as pm
 
@@ -811,6 +814,31 @@ def test_negative_binomial_logp_large_n():
 
     dlogp_expr = pt.grad(rewrite_pregrad(logp_expr), a)
     np.testing.assert_allclose(dlogp_expr.eval({a: -300.0}), 3.0)
+
+
+def test_negative_binomial_poisson_limit_uses_log_mean():
+    log_mu = pt.dvector("log_mu")
+    alpha = pt.dscalar("alpha")
+    counts = pt.lvector("counts")
+    rv = pm.NegativeBinomial.dist(mu=pt.exp(log_mu), alpha=alpha)
+    logp_expr = rewrite_pregrad(pm.logp(rv, counts))
+    dlogp_expr = pt.grad(logp_expr.sum(), log_mu)
+
+    # A scalar log(alpha) is useful. Neither output needs a log of the reconstructed mean.
+    for var in ancestors([logp_expr, dlogp_expr]):
+        op = var.owner_op
+        if isinstance(op, Elemwise) and isinstance(op.scalar_op, Log):
+            assert log_mu not in ancestors(var.owner.inputs)
+
+    fn = pm.compile([log_mu, alpha, counts], [logp_expr, dlogp_expr])
+    log_mu_value = np.array([-1000.0, 0.7])
+    counts_value = np.array([3, 5], dtype=np.int64)
+    mu_value = np.exp(log_mu_value)
+    logp_value, dlogp_value = fn(log_mu_value, 1e12, counts_value)
+    np.testing.assert_allclose(
+        logp_value, counts_value * log_mu_value - mu_value - sp.gammaln(counts_value + 1)
+    )
+    np.testing.assert_allclose(dlogp_value, counts_value - mu_value)
 
 
 def test_negative_binomial_logp_stable_when_mu_overflows():
