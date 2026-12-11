@@ -320,13 +320,13 @@ class Uniform(BoundedContinuous):
 
     def logcdf(value, lower, upper):
         res = pt.switch(
-            pt.lt(value, lower),
-            -np.inf,
+            pt.lt(value, upper),
             pt.switch(
-                pt.lt(value, upper),
+                pt.le(value, lower),
+                -np.inf,
                 pt.log(value - lower) - pt.log(upper - lower),
-                0,
             ),
+            0,
         )
 
         return check_parameters(
@@ -1262,7 +1262,7 @@ class Beta(UnitContinuous):
 
     def logcdf(value, alpha, beta):
         logcdf = pt.switch(
-            pt.lt(value, 0),
+            pt.le(value, 0),
             -np.inf,
             pt.switch(
                 pt.lt(value, 1),
@@ -1386,7 +1386,7 @@ class Kumaraswamy(UnitContinuous):
 
     def logcdf(value, a, b):
         res = pt.switch(
-            pt.lt(value, 0),
+            pt.le(value, 0),
             -np.inf,
             pt.switch(
                 pt.lt(value, 1),
@@ -1921,8 +1921,7 @@ class StudentT(Continuous):
     @classmethod
     def dist(cls, nu, mu=0, *, sigma=None, lam=None, **kwargs):
         nu = pt.as_tensor_variable(nu)
-        lam, sigma = get_tau_sigma(tau=lam, sigma=sigma)
-        sigma = pt.as_tensor_variable(sigma)
+        _, sigma = get_tau_sigma(tau=lam, sigma=sigma)
 
         return super().dist([nu, mu, sigma], **kwargs)
 
@@ -1933,25 +1932,24 @@ class StudentT(Continuous):
         return mu
 
     def logp(value, nu, mu, sigma):
-        lam, _ = get_tau_sigma(sigma=sigma)
+        standardized = (value - mu) / sigma
 
         res = (
             gammaln((nu + 1.0) / 2.0)
-            + 0.5 * pt.log(lam / (nu * np.pi))
             - gammaln(nu / 2.0)
-            - (nu + 1.0) / 2.0 * pt.log1p(lam * (value - mu) ** 2 / nu)
+            - 0.5 * pt.log(nu * np.pi)
+            - pt.log(sigma)
+            - (nu + 1.0) / 2.0 * pt.log1p(pt.sqr(standardized) / nu)
         )
 
         return check_parameters(
             res,
-            lam > 0,
+            sigma > 0,
             nu > 0,
-            msg="lam > 0, nu > 0",
+            msg="sigma > 0, nu > 0",
         )
 
     def logcdf(value, nu, mu, sigma):
-        _, sigma = get_tau_sigma(sigma=sigma)
-
         is_inf = pt.isinf(value)
         # Keep the unused beta-CDF branch finite, including its parameter gradients.
         safe_value = pt.switch(is_inf, mu, value)
@@ -2194,7 +2192,7 @@ class Pareto(BoundedContinuous):
         arg = (m / value) ** alpha
 
         res = pt.switch(
-            pt.lt(value, m),
+            pt.le(value, m),
             -np.inf,
             pt.switch(
                 pt.le(arg, 1e-5),
@@ -2644,7 +2642,7 @@ class InverseGamma(PositiveContinuous):
 
     def logcdf(value, alpha, beta):
         res = pt.switch(
-            pt.lt(value, 0),
+            pt.le(value, 0),
             -np.inf,
             pt.log(pt.gammaincc(alpha, beta / value)),
         )

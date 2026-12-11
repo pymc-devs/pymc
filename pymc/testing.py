@@ -49,7 +49,7 @@ from pymc.logprob.utils import (
 )
 from pymc.model.core import Model
 from pymc.model.fgraph import ModelVar, fgraph_from_model
-from pymc.pytensorf import compile, floatX, inputvars, rvs_in_graph
+from pymc.pytensorf import compile, cont_inputs, floatX, inputvars, rewrite_pregrad, rvs_in_graph
 
 # This mode can be used for tests where model compilations takes the bulk of the runtime
 # AND where we don't care about posterior numerical or sampling stability (e.g., when
@@ -422,10 +422,12 @@ def check_logcdf(
     domain: Domain,
     paramdomains: dict[str, Domain],
     scipy_logcdf: Callable,
+    *,
     decimal: int | None = None,
     n_samples: int = 100,
     skip_paramdomain_inside_edge_test: bool = False,
     skip_paramdomain_outside_edge_test: bool = False,
+    check_support_endpoints: bool = True,
 ) -> None:
     """
     Test PyMC logcdf and equivalent scipy logcdf methods give similar results for valid values and parameters inside the supported edges.
@@ -466,6 +468,11 @@ def check_logcdf(
     skip_paramdomain_outside_edge_test : Bool
         Whether to run test 2., which checks that pymc distribution logcdf
         returns -inf for invalid parameter values outside the supported domain edge
+    check_support_endpoints : bool
+        Check both tails at finite scalar domain edges that enclose the support,
+        including the parameter gradient of the log tail with probability one.
+        Defaults to True for continuous distributions. Set to False when the
+        parameter domains allow the support to extend beyond the value domain.
 
     """
     import pytest
@@ -495,6 +502,31 @@ def check_logcdf(
 
     valid_value = domain.vals[0]
     valid_params = {param: paramdomain.vals[0] for param, paramdomain in paramdomains.items()}
+
+    if check_support_endpoints and np.issubdtype(dist.dtype, np.floating):
+        params = inputvars(dist)
+        differentiable_params: list[Variable] = cont_inputs(dist)
+        # Test that the log tails are 0 and -inf at each finite domain edge.
+        # If the edges enclose the support, survival at the lower edge and the
+        # CDF at the upper edge are always one, so their log gradients are zero.
+        # The other tail has probability zero, and the gradient of log(0) is undefined.
+        for bound, tails in [(domain.lower, (logccdf, logcdf)), (domain.upper, (logcdf, logccdf))]:
+            if np.ndim(bound) != 0 or not np.isfinite(bound):
+                continue
+            log_full_tail, log_empty_tail = [tail(dist, bound) for tail in tails]
+            cost: Variable = rewrite_pregrad(pt.sum(log_full_tail))
+            gradient: Sequence[Variable] = pt.grad(  # type: ignore[assignment]
+                cost, differentiable_params, disconnected_inputs="ignore"
+            )
+            endpoint_fn = compile(
+                params, [log_full_tail, log_empty_tail, *gradient], on_unused_input="ignore"
+            )
+            full_tail, empty_tail, *grads = endpoint_fn(**valid_params)
+            npt.assert_equal(full_tail, 0, err_msg=f"{bound=}")
+            npt.assert_equal(empty_tail, -np.inf, err_msg=f"{bound=}")
+            for grad in grads:
+                npt.assert_equal(grad, 0, err_msg=f"{bound=}")
+
     valid_params["value"] = valid_value
 
     # Test pymc distribution raises ParameterValueError for parameters outside the

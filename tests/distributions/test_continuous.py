@@ -23,6 +23,7 @@ import scipy.special as sp
 import scipy.stats as st
 
 from pytensor.compile.mode import Mode
+from pytensor.graph.basic import equal_computations
 
 import pymc as pm
 
@@ -30,7 +31,7 @@ from pymc.distributions.continuous import get_tau_sigma, interpolated
 from pymc.distributions.dist_math import clipped_beta_rvs
 from pymc.logprob.basic import icdf, logcdf, logp
 from pymc.logprob.utils import ParameterValueError
-from pymc.pytensorf import floatX
+from pymc.pytensorf import floatX, rewrite_pregrad
 from pymc.testing import (
     BaseTestDistributionRandom,
     Circ,
@@ -182,6 +183,9 @@ class TestMatchesScipy:
             lambda q, lower, upper: st.uniform.ppf(q=q, loc=lower, scale=upper - lower),
             skip_paramdomain_outside_edge_test=True,
         )
+        point_mass = pm.Uniform.dist(lower=1, upper=1)
+        npt.assert_equal(logcdf(point_mass, [0, 1, 2]).eval(), [-np.inf, 0, 0])
+
         # Custom logp / logcdf check for invalid parameters
         invalid_dist = pm.Uniform.dist(lower=1, upper=0)
         with pytensor.config.change_flags(mode=Mode("py")):
@@ -348,6 +352,7 @@ class TestMatchesScipy:
             lambda value, mu, lam, alpha: st.invgauss.logcdf(
                 value, mu=mu / lam, scale=lam, loc=alpha
             ),
+            check_support_endpoints=False,  # The lower support bound is alpha.
         )
 
     @pytest.mark.parametrize(
@@ -468,6 +473,45 @@ class TestMatchesScipy:
             {"lam": Rplus},
             lambda q, lam: st.expon.ppf(q, loc=0, scale=1 / lam),
         )
+
+    def test_exponential_logccdf(self):
+        """Check that the fallback cancels both log complements before differentiation.
+
+        Below the support the log survival is zero. On the support it is
+        ``-value / scale``, with the real-domain guard from the cancellation.
+        Canonicalization writes the reciprocal as a power and combines the
+        three factors into one multiplication.
+
+        Check that the far-tail gradient stays finite. At infinite observations,
+        check only the log survival value.
+        """
+        value, log_scale = pt.scalars("value", "log_scale")
+        scale = pt.exp(log_scale)
+        logccdf = rewrite_pregrad(pm.logccdf(pm.Exponential.dist(scale=scale), value))
+        minus_one = floatX(-1.0)
+        zero = floatX(0.0)
+        logsf_in_support = pt.mul(minus_one, scale**minus_one, value)
+        expected = pt.switch(
+            value < zero,
+            zero,
+            pt.switch(
+                logsf_in_support <= zero,
+                logsf_in_support,
+                floatX(np.nan),
+            ),
+        )
+        assert equal_computations([logccdf], [expected])
+
+        dlogccdf = pt.grad(logccdf, log_scale)
+        logccdf_fn = pm.compile([value, log_scale], [logccdf, dlogccdf])
+
+        scale_value = 2.0
+        log_scale_value = floatX(np.log(scale_value))
+        for x in [-np.inf, -1.0, 0.0, 1.0, 2000.0, np.inf]:
+            actual, gradient = logccdf_fn(x, log_scale_value)
+            npt.assert_allclose(actual, st.expon.logsf(x, scale=scale_value))
+            if np.isfinite(x):
+                npt.assert_allclose(gradient, max(x, 0) / scale_value)
 
     def test_laplace(self):
         check_logp(
@@ -756,6 +800,7 @@ class TestMatchesScipy:
             Rplus,
             {"alpha": Rplusbig, "m": Rplusbig},
             lambda value, alpha, m: st.pareto.logcdf(value, alpha, scale=m),
+            check_support_endpoints=False,  # The lower support bound is m.
         )
         check_icdf(
             pm.Pareto,
