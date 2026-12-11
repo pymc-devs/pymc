@@ -936,6 +936,9 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
                 f"'{name}' has coord values. Pass `set_dim(..., coord_values=...)` to update them."
             )
         if coord_values is not None:
+            # tuple(DataArray) iterates yielding 0-d DataArrays instead of plain values
+            if isinstance(coord_values, xr.DataArray):
+                coord_values = coord_values.values
             len_cvals = len(coord_values)
             if len_cvals != new_length:
                 raise ShapeError(
