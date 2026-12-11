@@ -289,7 +289,6 @@ class TestSimulator:
             with pm.Model() as m:
                 sim = pm.Simulator("sim", self.normal_sim, 0, params=(1))
 
-    @pytest.mark.xfail(reason="KL not refactored")
     def test_automatic_use_of_sort(self, seeded_test):
         with pm.Model() as model:
             s_k = pm.Simulator(
@@ -300,7 +299,41 @@ class TestSimulator:
                 sum_stat="sort",
                 observed=self.data,
             )
-        assert s_k.distribution.sum_stat is pm.distributions.simulator.identity
+        assert type(s_k.owner.op)._sum_stat is pm.distributions.simulator.identity
+
+    @pytest.mark.parametrize("shape", [(50,), (40, 3)])
+    def test_kullback_leibler_distance(self, shape):
+        from scipy.spatial import cKDTree
+
+        rng = np.random.default_rng(1234)
+        obs_data = rng.normal(size=shape)
+        sim_data = rng.normal(1, 2, size=shape)
+        epsilon = 0.5
+
+        res = pm.distributions.simulator.kullback_leibler(
+            epsilon, pytensor.tensor.as_tensor(obs_data), pytensor.tensor.as_tensor(sim_data)
+        ).eval()
+
+        # Reference implementation with nearest neighbor distances from scipy
+        obs_data = obs_data.reshape(shape[0], -1)
+        sim_data = sim_data.reshape(shape[0], -1)
+        n, d = obs_data.shape
+        rho_d = cKDTree(obs_data).query(obs_data, 2)[0][:, 1]
+        nu_d = cKDTree(sim_data).query(obs_data, 1)[0]
+        expected = d / n * np.sum(-np.log(nu_d / rho_d) / epsilon) + np.log(n / (n - 1))
+
+        np.testing.assert_allclose(res, expected)
+
+    def test_kullback_leibler_smc(self):
+        data = np.random.default_rng(1234).normal(size=200)
+        with pm.Model():
+            a = pm.Normal("a", mu=0, sigma=1)
+            b = pm.HalfNormal("b", sigma=1)
+            pm.Simulator("s", self.normal_sim, a, b, distance="kullback_leibler", observed=data)
+            trace = pm.sample_smc(draws=500, chains=1, return_inferencedata=False, random_seed=1234)
+
+        assert abs(data.mean() - trace["a"].mean()) < 0.1
+        assert abs(data.std() - trace["b"].mean()) < 0.2
 
     def test_name_is_string_type(self, seeded_test):
         with self.SMABC_potential:
