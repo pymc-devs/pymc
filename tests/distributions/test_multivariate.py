@@ -2730,6 +2730,29 @@ def test_mvstudentt_method():
     assert all_svd_method(resized_x.owner.op.fgraph)
 
 
+def test_precision_mv_normal_batched():
+    rng = np.random.default_rng(sum(map(ord, "one per observation")))
+
+    k, n = 3, 5
+    A = rng.normal(size=(n, k, k))
+    Q_test = np.einsum("bij,bkj->bik", A, A) + np.eye(k)
+    Sigma_test = np.linalg.inv(Q_test)
+    mu_test = np.zeros(k)
+    y_test = rng.normal(size=(n, k))
+
+    with Model() as m:
+        Q = pm.Flat("Q", shape=(n, k, k))
+        y = pm.MvNormal("y", mu=mu_test, tau=Q, observed=y_test)
+
+    # n != k, so a batch contracted along the wrong axis fails to compile
+    logp_fn = m.compile_logp(vars=[y], sum=False)
+
+    np.testing.assert_allclose(
+        logp_fn({"Q": Q_test})[0],
+        [st.multivariate_normal.logpdf(y_test[i], mu_test, cov=Sigma_test[i]) for i in range(n)],
+    )
+
+
 def test_precision_mv_normal_optimization():
     rng = np.random.default_rng(sum(map(ord, "be precise")))
 
