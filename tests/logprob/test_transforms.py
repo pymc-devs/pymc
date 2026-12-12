@@ -45,6 +45,7 @@ from pytensor.graph.basic import equal_computations
 
 from pymc.distributions.continuous import Cauchy, ChiSquared
 from pymc.distributions.discrete import Bernoulli
+from pymc.distributions.multivariate import MvNormal
 from pymc.logprob.basic import conditional_logp, icdf, logccdf, logcdf, logp
 from pymc.logprob.transforms import (
     ArccoshTransform,
@@ -773,6 +774,22 @@ def test_multivariate_rv_transform(shift, scale):
             scale_mat @ cov @ scale_mat.T,
         ),
     )
+
+
+def test_multivariate_rv_transform_with_trailing_axis():
+    mu = pt.vector("mu")
+    value = pt.matrix("value")
+    scale = np.array([2.0, -0.5, 1.5], dtype=mu.dtype)
+    x = MvNormal.dist(mu=mu, cov=np.eye(3, dtype=mu.dtype), size=2)
+    transformed = (x * scale + 1)[..., None]
+    logp_fn = pytensor.function([mu, value], logp(transformed, value[..., None]))
+
+    mean = np.array([0.2, -0.4, 0.7], dtype=mu.dtype)
+    obs = np.array([[0.4, -0.2, 1.3], [0.2, 1.1, -0.4]], dtype=value.dtype)
+    expected = sp.stats.multivariate_normal.logpdf(obs, mean * scale + 1, np.diag(scale**2))
+    result = logp_fn(mean, obs)
+    assert result.shape == (2, 1)
+    np.testing.assert_allclose(result[:, 0], expected, rtol=1e-6)
 
 
 def test_not_implemented_discrete_rv_transform():

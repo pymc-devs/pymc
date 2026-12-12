@@ -51,6 +51,18 @@ def test_matrix_vector_transform(univariate, batch_shape):
     )
 
 
+def test_matrix_vector_transform_after_shift():
+    mu = tensor("mu", shape=(2,))
+    shift = np.array([0.5, -0.1], dtype=mu.dtype)
+    A = np.array([[1.0, 0.2], [-0.5, 1.5]], dtype=mu.dtype)
+    x = MvNormal.dist(mu=mu, cov=np.eye(2, dtype=mu.dtype))
+    value = np.array([-0.8, 0.9], dtype=mu.dtype)
+    actual = logp(A @ (x + shift), value)
+    expected = logp(MvNormal.dist(mu=A @ (mu + shift), cov=A @ A.T), value)
+    point = {mu: np.array([1.0, -0.5], dtype=mu.dtype)}
+    np.testing.assert_allclose(actual.eval(point), expected.eval(point), rtol=1e-6)
+
+
 def test_matrix_matrix_transform():
     rng = np.random.default_rng(46)
 

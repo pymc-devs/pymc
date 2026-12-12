@@ -77,6 +77,7 @@ from pytensor.scalar import (
     Sqrt,
     Tanh,
 )
+from pytensor.tensor.elemwise import DimShuffle
 from pytensor.tensor.exceptions import NotScalarConstantError
 from pytensor.tensor.math import (
     abs,
@@ -211,6 +212,19 @@ class MeasurableTransform(MeasurableElemwise):
         super().__init__(*args, **kwargs)
 
 
+def _transform_support_axes(rv: TensorVariable, ndim_supp: int) -> tuple[int, ...]:
+    """Find the axes consumed by the base logp through elementwise transforms."""
+    while isinstance(rv.owner.op, MeasurableTransform):
+        rv = rv.owner.inputs[rv.owner.op.measurable_input_idx]
+
+    if isinstance(rv.owner.op, DimShuffle):
+        # A DimShuffle below a multivariate transform can insert singleton
+        # axes anywhere, but cannot transpose the original dimensions.
+        axes = [i for i, dim in enumerate(rv.owner.op.new_order) if dim != "x"]
+        return tuple(axes[-ndim_supp:])
+    return tuple(range(-ndim_supp, 0))
+
+
 @_logprob.register(MeasurableTransform)
 def measurable_transform_logprob(op: MeasurableTransform, values, *inputs, **kwargs):
     """Compute the log-probability graph for a `MeasurabeTransform`."""
@@ -237,11 +251,9 @@ def measurable_transform_logprob(op: MeasurableTransform, values, *inputs, **kwa
     jacobian = op.transform_elemwise.log_jac_det(value, *other_inputs)
 
     if input_logprob.ndim < value.ndim:
-        # For multivariate variables, the Jacobian is diagonal.
-        # We can get the right result by summing the last dimensions
-        # of `transform_elemwise.log_jac_det`
+        # Sum the diagonal log-Jacobian over the same axes as the base logp.
         ndim_supp = value.ndim - input_logprob.ndim
-        jacobian = jacobian.sum(axis=tuple(range(-ndim_supp, 0)))
+        jacobian = jacobian.sum(axis=_transform_support_axes(measurable_input, ndim_supp))
 
     # The jacobian is used to ensure a value in the supported domain was provided
     return pt.switch(pt.isnan(jacobian), -np.inf, input_logprob + jacobian)
