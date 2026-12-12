@@ -279,6 +279,32 @@ def test_convert_data(input_dtype):
         assert pytensor_output.dtype == intX
 
 
+def test_convert_data_does_not_wrap_integers_outside_intX():
+    # Downcasting to intX (int32, or int16 under float32) must not wrap values silently
+    intX = pm.pytensorf._conversion_map[pytensor.config.floatX]
+    info = np.iinfo(intX)
+    data = np.array([0, info.max + 1, info.min - 1], dtype="int64")
+
+    res = convert_data(data)
+    np.testing.assert_array_equal(res, data)
+
+    with pm.Model() as m:
+        x = pm.Data("x", data)
+        y = pm.Poisson("y", 1.0, observed=np.abs(data))
+    np.testing.assert_array_equal(x.get_value(), data)
+    np.testing.assert_array_equal(m.rvs_to_values[y].data, np.abs(data))
+
+    # Values that fit are still downcast as before
+    small = np.array([0, info.max, info.min], dtype="int64")
+    assert convert_data(small).dtype == intX
+
+    # Updating an intX container with values that don't fit raises instead of wrapping
+    with pm.Model() as m:
+        pm.Data("z", small)
+    with pytest.raises(TypeError, match="loss of precision"):
+        pm.set_data({"z": data}, model=m)
+
+
 def test_pandas_to_array_pandas_index():
     data = pd.Index([1, 2, 3])
     result = convert_data(data)

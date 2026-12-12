@@ -99,8 +99,9 @@ def convert_data(data) -> np.ndarray | Variable:
     -------
     converted : ndarray, MaskedArray, sparse matrix or Variable
         ``data`` cast to ``floatX`` if it has no ``dtype``. Otherwise floats go to ``floatX``,
-        integers to the matching ``intX`` (``int32`` when ``floatX`` is ``float64``), and other
-        dtypes are unchanged. A masked array with nothing masked comes back filled.
+        integers to the matching ``intX`` (``int32`` when ``floatX`` is ``float64``) if their
+        values fit in it, and other dtypes are unchanged. A masked array with nothing masked
+        comes back filled.
 
     Examples
     --------
@@ -318,10 +319,27 @@ def smartfloatX(x):
     return x
 
 
+def _fits_in_intX(x) -> bool:
+    """Whether the values of a numerical integer array can be cast to intX without wrapping."""
+    if isinstance(x, Variable):
+        return True
+    if sparse.issparse(x):
+        values = x.data
+    elif isinstance(x, np.ma.MaskedArray):
+        values = x.compressed()
+    else:
+        values = x
+    if values.size == 0:
+        return True
+    info = np.iinfo(_conversion_map[pytensor.config.floatX])
+    return bool(info.min <= values.min() and values.max() <= info.max)
+
+
 def smarttypeX(x):
     if str(x.dtype).startswith("float"):
         x = floatX(x)
-    elif str(x.dtype).startswith("int"):
+    elif str(x.dtype).startswith("int") and _fits_in_intX(x):
+        # Integers that don't fit in intX keep their dtype, instead of silently wrapping
         x = intX(x)
     return x
 
