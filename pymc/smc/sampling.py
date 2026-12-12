@@ -344,12 +344,18 @@ def _save_sample_stats(
         for stat, value in sample_settings_dict.items():
             setattr(trace.report, stat, value)
     else:
+        stat_dims: dict[str, list[str]] = {}
         for stat, value in sample_stats_dict.items():
             if chains > 1:
-                # Different chains might have more iteration steps, leading to a
-                # non-square `sample_stats` dataset, we cast as `object` to avoid
-                # numpy ragged array deprecation warning
-                sample_stats_dict[stat] = np.array(value, dtype=object)
+                # Chains can run a different number of stages, so the per-stage
+                # stats are ragged. Pad with NaN to get a square array: object
+                # arrays cannot be saved to netcdf (see #5263).
+                n_stages = max(len(chain_values) for chain_values in value)
+                padded = np.full((chains, n_stages), np.nan)
+                for chain_idx, chain_values in enumerate(value):
+                    padded[chain_idx, : len(chain_values)] = chain_values
+                sample_stats_dict[stat] = padded
+                stat_dims[stat] = ["stage"]
             else:
                 sample_stats_dict[stat] = np.array(value)
 
@@ -358,6 +364,7 @@ def _save_sample_stats(
             attrs=sample_settings_dict,
             inference_library=pymc,
             sample_dims=["chain"],
+            dims=stat_dims,
         )
 
         ikwargs: dict[str, Any] = {"model": model}
