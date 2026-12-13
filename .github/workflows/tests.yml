@@ -56,7 +56,6 @@ jobs:
       matrix:
         linker: [cvm, numba]
         python-version: ["3.15"]
-        python-version: ["3.15"]
         test-subset:
           - |
             tests/test_util.py
