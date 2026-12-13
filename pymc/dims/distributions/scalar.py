@@ -37,7 +37,9 @@ from pymc.distributions.continuous import (
     flat,
     halfflat,
     truncated_normal,
+    wald,
 )
+from pymc.distributions.continuous import Wald as RegularWald
 from pymc.distributions.discrete import NegativeBinomial as RegularNegativeBinomial
 from pymc.distributions.distribution import DiracDeltaRV
 from pymc.pytensorf import continuous_types, floatX
@@ -78,7 +80,7 @@ class HalfFlat(PositiveDimDistribution):
 @copy_docstring(regular_dists.Triangular)
 class Triangular(DimDistribution):
     def __new__(
-        cls, name, lower=0, upper=1, c=0.5, default_transform=UNSET, observed=None, **kwargs
+        cls, name, lower=0.0, upper=1.0, c=0.5, default_transform=UNSET, observed=None, **kwargs
     ):
         if observed is None and default_transform is UNSET:
             default_transform = IntervalTransform(lower, upper)
@@ -104,7 +106,7 @@ class Triangular(DimDistribution):
 class Uniform(DimDistribution):
     xrv_op = ptxr.uniform
 
-    def __new__(cls, name, lower=0, upper=1, default_transform=UNSET, observed=None, **kwargs):
+    def __new__(cls, name, lower=0.0, upper=1.0, default_transform=UNSET, observed=None, **kwargs):
         if observed is None and default_transform is UNSET:
             default_transform = IntervalTransform(lower, upper)
         return super().__new__(
@@ -118,7 +120,7 @@ class Uniform(DimDistribution):
         )
 
     @classmethod
-    def dist(cls, lower=0, upper=1, **kwargs):
+    def dist(cls, lower=0.0, upper=1.0, **kwargs):
         return super().dist([lower, upper], **kwargs)
 
 
@@ -127,7 +129,7 @@ class Normal(DimDistribution):
     xrv_op = ptxr.normal
 
     @classmethod
-    def dist(cls, mu=0, sigma=None, *, tau=None, **kwargs):
+    def dist(cls, mu=0.0, sigma=None, *, tau=None, **kwargs):
         sigma = _get_sigma_from_either_sigma_or_tau(sigma=sigma, tau=tau)
         return super().dist([mu, sigma], **kwargs)
 
@@ -283,7 +285,7 @@ class Laplace(DimDistribution):
     xrv_op = ptxr.laplace
 
     @classmethod
-    def dist(cls, mu=0, b=1, **kwargs):
+    def dist(cls, mu=0.0, b=1.0, **kwargs):
         return super().dist([mu, b], **kwargs)
 
 
@@ -353,6 +355,16 @@ class InverseGamma(PositiveDimDistribution):
                 "Incompatible parameterization. Either use alpha and (optionally) beta, or mu and sigma"
             )
         return super().dist([alpha, beta], **kwargs)
+
+
+@copy_docstring(regular_dists.Wald)
+class Wald(PositiveDimDistribution):
+    xrv_op = ptxr.as_xrv(wald)
+
+    @classmethod
+    def dist(cls, mu=None, lam=None, *, phi=None, alpha=0.0, **kwargs):
+        mu, lam, phi = RegularWald.get_mu_lam_phi(mu=mu, lam=lam, phi=phi)
+        return super().dist([mu, lam, alpha], **kwargs)
 
 
 @copy_docstring(regular_dists.Weibull)

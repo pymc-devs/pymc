@@ -283,9 +283,9 @@ class Uniform(BoundedContinuous):
 
     Parameters
     ----------
-    lower : tensor_like of float, default 0
+    lower : tensor_like of float, default 0.0
         Lower limit.
-    upper : tensor_like of float, default 1
+    upper : tensor_like of float, default 1.0
         Upper limit.
     """
 
@@ -293,7 +293,7 @@ class Uniform(BoundedContinuous):
     bound_args_indices = (2, 3)  # Lower, Upper
 
     @classmethod
-    def dist(cls, lower=0, upper=1, **kwargs):
+    def dist(cls, lower=0.0, upper=1.0, **kwargs):
         lower = pt.as_tensor_variable(lower)
         upper = pt.as_tensor_variable(upper)
         return super().dist([lower, upper], **kwargs)
@@ -488,11 +488,11 @@ class Normal(Continuous):
 
     Parameters
     ----------
-    mu : tensor_like of float, default 0
+    mu : tensor_like of float, default 0.0
         Mean.
     sigma : tensor_like of float, optional
         Standard deviation (sigma > 0) (only required if tau is not specified).
-        Defaults to 1 if neither sigma nor tau is specified.
+        Defaults to 1.0 if neither sigma nor tau is specified.
     tau : tensor_like of float, optional
         Precision (tau > 0) (only required if sigma is not specified).
 
@@ -510,7 +510,7 @@ class Normal(Continuous):
     rv_op = normal
 
     @classmethod
-    def dist(cls, mu=0, sigma=None, tau=None, **kwargs):
+    def dist(cls, mu=0.0, sigma=None, tau=None, **kwargs):
         tau, sigma = get_tau_sigma(tau=tau, sigma=sigma)
         sigma = pt.as_tensor_variable(sigma)
         mu = pt.as_tensor_variable(mu)
@@ -1498,7 +1498,7 @@ class Exponential(PositiveContinuous):
         )
 
     def icdf(value, mu):
-        res = -mu * pt.log(1 - value)
+        res = -mu * pt.log1p(-value)
         res = check_icdf_value(res, value)
         return check_icdf_parameters(
             res,
@@ -2657,7 +2657,7 @@ class InverseGamma(PositiveContinuous):
         )
 
     def icdf(value, alpha, beta):
-        return icdf(1 / Gamma.dist(alpha, beta), value)
+        return icdf(1 / Gamma.dist(alpha, beta), value, warn_rvs=False)
 
 
 class ChiSquared:
@@ -2835,7 +2835,7 @@ class Weibull(PositiveContinuous):
         )
 
     def icdf(value, alpha, beta):
-        res = beta * (-pt.log(1 - value)) ** (1 / alpha)
+        res = beta * (-pt.log1p(-value)) ** (1 / alpha)
         res = check_icdf_value(res, value)
         return check_icdf_parameters(
             res,
@@ -3347,11 +3347,11 @@ class Triangular(BoundedContinuous):
 
     Parameters
     ----------
-    lower : tensor_like of float, default 0
+    lower : tensor_like of float, default 0.0
         Lower limit.
     c : tensor_like of float, default 0.5
         Mode.
-    upper : tensor_like of float, default 1
+    upper : tensor_like of float, default 1.0
         Upper limit.
     """
 
@@ -3359,7 +3359,7 @@ class Triangular(BoundedContinuous):
     bound_args_indices = (2, 4)  # lower, upper
 
     @classmethod
-    def dist(cls, lower=0, upper=1, c=0.5, *args, **kwargs):
+    def dist(cls, lower=0.0, upper=1.0, c=0.5, *args, **kwargs):
         lower = pt.as_tensor_variable(lower)
         upper = pt.as_tensor_variable(upper)
         c = pt.as_tensor_variable(c)

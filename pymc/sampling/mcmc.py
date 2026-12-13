@@ -38,6 +38,7 @@ import pytensor.gradient as tg
 
 from pytensor.compile.mode import get_mode
 from pytensor.graph.basic import Variable
+from pytensor.graph.null_type import NullType
 from pytensor.link.jax.linker import JAXLinker
 from pytensor.link.numba.linker import NumbaLinker
 from rich.theme import Theme
@@ -318,31 +319,45 @@ def assign_step_methods(
                     )
             assigned_vars = assigned_vars.union(set(step.vars))
 
-    # Use competence classmethods to select step methods for remaining
-    # variables
-    methods_list: list[type[BlockedStep]] = list(methods or STEP_METHODS)
-    selected_steps: dict[type[BlockedStep], list] = {}
-    model_logp = model.logp()
-
-    for var in model.value_vars:
-        if var not in assigned_vars:
-            # determine if a gradient can be computed
-            has_gradient = getattr(var, "dtype") not in discrete_types
-            if has_gradient:
-                try:
-                    tg.grad(model_logp, var)  # type: ignore[arg-type]
-                except (NotImplementedError, tg.NullTypeGradError):
-                    has_gradient = False
-
-            # select the best method
-            rv_var = model.values_to_rvs[var]
-            selected = max(
-                methods_list,
-                key=lambda method, var=rv_var, has_gradient=has_gradient: method._competence(  # type: ignore[misc]
-                    var, has_gradient
-                ),
+    vars_to_assign = [var for var in model.value_vars if var not in assigned_vars]
+    vars_with_gradients: set[Variable] = set()
+    if cont_vars_to_assign := [
+        var for var in vars_to_assign if getattr(var, "dtype") not in discrete_types
+    ]:
+        model_logp: Variable = model.logp()  # type: ignore[assignment]
+        try:
+            grads: list[Variable] = tg.grad(  # type: ignore[assignment]
+                model_logp, cont_vars_to_assign, null_gradients="return"
             )
-            selected_steps.setdefault(selected, []).append(var)
+        except (NotImplementedError, tg.NullTypeGradError):
+            # A missing pullback can abort the batch before gradients are returned.
+            # Probe variables separately to recover those with gradients.
+            for var in cont_vars_to_assign:
+                try:
+                    tg.grad(model_logp, var)
+                except (NotImplementedError, tg.NullTypeGradError):
+                    continue
+                vars_with_gradients.add(var)
+        else:
+            vars_with_gradients = {
+                var
+                for var, grad in zip(cont_vars_to_assign, grads, strict=True)
+                if not isinstance(grad.type, NullType)
+            }
+
+    # Use competence classmethods to select step methods for remaining variables.
+    methods_list: list[type[BlockedStep]] = list(methods or STEP_METHODS)
+    selected_steps: dict[type[BlockedStep], list[Variable]] = {}
+    for var in vars_to_assign:
+        rv_var = model.values_to_rvs[var]
+        has_gradient = var in vars_with_gradients
+        selected = max(
+            methods_list,
+            key=lambda method, var=rv_var, has_gradient=has_gradient: method._competence(  # type: ignore[misc]
+                var, has_gradient
+            ),
+        )
+        selected_steps.setdefault(selected, []).append(var)
 
     return provided_steps, selected_steps
 
@@ -401,6 +416,10 @@ def _sample_external_nuts(
     nuts_kwargs = nuts_kwargs.copy()
     compile_kwargs = compile_kwargs.copy()
     idata_kwargs = {} if idata_kwargs is None else idata_kwargs.copy()
+
+    target_accept = nuts_kwargs.get("target_accept")
+    if target_accept is not None and not 0 < target_accept < 1:
+        raise ValueError(f"target_accept must be in (0, 1), got {target_accept}")
 
     if "backend" in nuts_kwargs:
         warnings.warn(
@@ -696,6 +715,9 @@ def sample(
                 are also displayed.
 
             If True, the default is "split+stats" is used.
+    progressbar_theme : rich.theme.Theme or str, optional
+        Style of the progress bar. A ``Theme`` styles the terminal progress bar, and a string is
+        used as CSS for the progress bar in marimo notebooks.
     quiet : bool, default False
         If True, suppress all logging output and progress bars during sampling.
         This is useful when sampling in loops or when no output is desired.
@@ -1270,10 +1292,10 @@ def _sample_return(
         traces.sampling_time = t_sampling
 
         # Compute number of actual draws per chain
-        total_draws_per_chain = traces._sampling_state.draw_idx[:]
+        total_draws_per_chain = traces._sampling_state["draw_idx"][:]
         n_chains = len(traces.straces)
         desired_tune = traces.tuning_steps
-        desired_draw = len(traces.posterior.draw)
+        desired_draw = traces.posterior["draw"].shape[0]
         tuning_steps_per_chain = np.clip(total_draws_per_chain, 0, desired_tune)
         draws_per_chain = total_draws_per_chain - tuning_steps_per_chain
 
@@ -1304,8 +1326,6 @@ def _sample_return(
 
             if compute_convergence_checks:
                 warns = run_convergence_checks(idata, model)
-                for warn in warns:
-                    traces._sampling_state.global_warnings.append(np.array([warn]))
                 if not quiet:
                     log_warnings(warns)
 
@@ -1553,8 +1573,6 @@ def _iter_sample(
     step.setup_chain(rng, tune, draws - tune)
 
     point = start
-    if isinstance(trace, _ZarrChainBase):
-        trace.link_stepper(step)
 
     try:
         step.tune = bool(tune)
@@ -1578,15 +1596,7 @@ def _iter_sample(
 
             yield stats
 
-    except (KeyboardInterrupt, BaseException):
-        if isinstance(trace, _ZarrChainBase):
-            trace.record_sampling_state(step=step)
-        trace.close()
-        raise
-
-    else:
-        if isinstance(trace, _ZarrChainBase):
-            trace.record_sampling_state(step=step)
+    finally:
         trace.close()
 
 

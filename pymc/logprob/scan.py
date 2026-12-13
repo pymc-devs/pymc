@@ -315,11 +315,12 @@ def get_initval_from_scan_tap_input(inp) -> TensorVariable:
     ):
         raise ValueError
 
-    empty, initval, _ = inp.owner.inputs
+    empty, initval, stop = inp.owner.inputs
     if not isinstance(empty.owner.op, AllocEmpty):
         raise ValueError
 
-    return initval
+    # Canonicalization can strip the broadcast from the value assigned to the buffer.
+    return pt.broadcast_to(initval, empty[:stop].shape)
 
 
 @_logprob.register(MeasurableScan)

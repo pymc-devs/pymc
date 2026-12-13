@@ -55,7 +55,8 @@ jobs:
     strategy:
       matrix:
         linker: [cvm, numba]
-        python-version: ["3.14", "3.15"]
+        python-version: ["3.15"]
+        python-version: ["3.15"]
         test-subset:
           - |
             tests/test_util.py
@@ -145,6 +146,7 @@ jobs:
           - |
             tests/dims/distributions/test_core.py
             tests/dims/distributions/test_censored.py
+            tests/dims/distributions/test_custom.py
             tests/dims/distributions/test_scalar.py
             tests/dims/distributions/test_vector.py
             tests/dims/test_model.py
@@ -249,7 +251,7 @@ jobs:
     strategy:
       matrix:
         linker: [cvm, numba]
-        python-version: ["3.14"]
+        python-version: ["3.15"]
         test-subset:
           - |
             tests/sampling/test_parallel.py
@@ -364,9 +366,9 @@ jobs:
       matrix:
         linker: [cvm, numba]
         os: [windows-2022]
-        python-version: ["3.14"]
+        python-version: ["3.15"]
         test-subset:
-          - tests/sampling/test_mcmc.py tests/ode/test_ode.py tests/ode/test_utils.py tests/distributions/test_transform.py
+          - tests/sampling/test_mcmc.py tests/ode/test_ode.py tests/ode/test_utils.py tests/distributions/test_transform.py tests/variational/test_inference.py
       fail-fast: false
     runs-on: ${{ matrix.os }}
     env:

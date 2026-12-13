@@ -8,5 +8,9 @@ updates:
     labels:
       - "Github CI/CD"
       - "no releasenotes"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
     cooldown:
       default-days: 7
