@@ -19,6 +19,7 @@ import pytest
 import pymc as pm
 
 from pymc.progress_bar import MCMCProgressBarManager, SMCProgressBarManager
+from pymc.progress_bar.rich_progress import RichProgressBackend
 from pymc.smc.kernels import IMH
 from pymc.step_methods import CompoundStep
 
@@ -184,3 +185,74 @@ def test_progressbar_nested_compound():
             pm.sample(**kwargs, cores=cores, progressbar="combined")
             pm.sample(**kwargs, cores=cores, progressbar="split")
             pm.sample(**kwargs, cores=cores, progressbar=False)
+
+
+def test_rich_backend_gates_refresh_by_timer():
+    """Regression test for https://github.com/pymc-devs/pymc/issues/7757"""
+    backend = RichProgressBackend(
+        step_name="Draw",
+        n_bars=1,
+        total=10,
+        combined=False,
+        full_stats=False,
+        progress_columns=[],
+        progress_stats={"draw": [0]},
+    )
+
+    with (
+        patch(
+            "pymc.progress_bar.rich_progress.perf_counter",
+            side_effect=[10.0, 10.02, 10.05, 10.12, 10.15, 10.22],
+        ),
+        backend,
+        patch.object(backend._progress, "update", wraps=backend._progress.update) as mock_update,
+        patch.object(backend._progress, "refresh", wraps=backend._progress.refresh) as mock_refresh,
+    ):
+        for draw in range(1, 6):
+            backend.update(
+                task_id=0,
+                advance=1,
+                failing=False,
+                stats={"draw": draw},
+                is_last=False,
+            )
+
+    assert [call.kwargs["refresh"] for call in mock_update.call_args_list] == [
+        False,
+        False,
+        True,
+        False,
+        True,
+    ]
+    assert mock_refresh.call_count == 2
+
+
+def test_rich_backend_is_last_always_refreshes_and_resets_timer():
+    backend = RichProgressBackend(
+        step_name="Draw",
+        n_bars=2,
+        total=5,
+        combined=False,
+        full_stats=False,
+        progress_columns=[],
+        progress_stats={"draw": [0, 0]},
+    )
+
+    with (
+        patch(
+            "pymc.progress_bar.rich_progress.perf_counter", side_effect=[10.0, 10.02, 10.05, 10.13]
+        ),
+        backend,
+        patch.object(backend._progress, "update", wraps=backend._progress.update) as mock_update,
+        patch.object(backend._progress, "refresh", wraps=backend._progress.refresh) as mock_refresh,
+    ):
+        backend.update(task_id=0, advance=1, failing=False, stats={"draw": 5}, is_last=True)
+        backend.update(task_id=1, advance=1, failing=False, stats={"draw": 1}, is_last=False)
+        backend.update(task_id=1, advance=1, failing=False, stats={"draw": 2}, is_last=False)
+
+    assert [call.kwargs["refresh"] for call in mock_update.call_args_list] == [
+        True,
+        False,
+        True,
+    ]
+    assert mock_refresh.call_count == 2

@@ -16,6 +16,7 @@ import warnings
 
 from collections.abc import Iterable
 from sys import stderr
+from time import perf_counter
 from typing import Any, Self
 
 from rich.box import SIMPLE_HEAD
@@ -235,6 +236,8 @@ class RichProgressBackend:
             theme=default_progress_theme if theme is None else theme,
         )
         self._tasks: list[TaskID | None] = []
+        self._last_refresh_time: float = float("-inf")
+        self._min_refresh_interval: float = 0.1
 
     def _create_progress_bar(
         self,
@@ -277,6 +280,7 @@ class RichProgressBackend:
     def __enter__(self) -> Self:
         self._progress.__enter__()
         self._initialize_tasks()
+        self._last_refresh_time = perf_counter()
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
@@ -339,9 +343,11 @@ class RichProgressBackend:
             self._progress.start_task(rich_task_id)
             self._started[task_id] = True
 
+        now = perf_counter()
         if is_last:
             if total is None:
                 total = self._progress.tasks[task_id].total  # type: ignore[assignment]
+            self._last_refresh_time = now
             self._progress.update(
                 rich_task_id,
                 completed=total,
@@ -371,11 +377,16 @@ class RichProgressBackend:
             unit = f"s/{action}"
             speed = 1 / speed
 
+        refresh = (now - self._last_refresh_time) >= self._min_refresh_interval
+        if refresh:
+            self._last_refresh_time = now
+
         self._progress.update(
             rich_task_id,
             sampling_speed=speed,
             speed_unit=unit,
             failing=failing,
+            refresh=refresh,
             total=total,
             **stats,
         )
