@@ -12,8 +12,6 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
-import logging
-
 import numpy as np
 import pytensor
 import pytensor.tensor as pt
@@ -27,8 +25,6 @@ from pymc.distributions.distribution import Distribution, _support_point
 from pymc.logprob.abstract import _logprob
 
 __all__ = ["Simulator"]
-
-_log = logging.getLogger(__name__)
 
 
 class SimulatorRV(RandomVariable):
@@ -83,16 +79,13 @@ class Simulator(Distribution):
         One of unnamed_params or params must be provided.
         If passed both unnamed_params and params, an error is raised.
     distance : PyTensor_Op, callable or str, default "gaussian"
-        Distance function. Available options are ``"gaussian"``, ``"laplace"``,
-        ``"kullback_leibler"`` or a user defined function (or PyTensor_Op) that takes
-        ``epsilon``, the summary statistics of observed_data and the summary statistics
-        of simulated_data as input.
+        Distance function. Available options are ``"gaussian"``, ``"laplace"``
+        or a user defined function (or PyTensor_Op) that takes ``epsilon``, the summary
+        statistics of observed_data and the summary statistics of simulated_data as input.
 
         ``gaussian``: :math:`-0.5 \left(\left(\frac{xo - xs}{\epsilon}\right)^2\right)`
 
         ``laplace``: :math:`-{\left(\frac{|xo - xs|}{\epsilon}\right)}`
-
-        ``kullback_leibler``: :math:`\frac{d}{n} \frac{1}{\epsilon} \sum_i^n -\log \left( \frac{{\nu_d}_i}{{\rho_d}_i} \right) + \log_r` [1]_
 
         ``distance="gaussian"`` + ``sum_stat="sort"`` is equivalent to the 1D 2-wasserstein distance
 
@@ -127,13 +120,6 @@ class Simulator(Distribution):
             simulator = pm.Simulator("simulator", simulator_fn, loc, scale, observed=data)
             idata = pm.sample_smc()
 
-    References
-    ----------
-    .. [1] Pérez-Cruz, F. (2008, July). Kullback-Leibler divergence
-        estimation of continuous distributions. In 2008 IEEE international
-        symposium on information theory (pp. 1666-1670). IEEE.
-        `link <https://ieeexplore.ieee.org/document/4595271>`__
-
     """
 
     rv_type = SimulatorRV
@@ -163,13 +149,6 @@ class Simulator(Distribution):
                 distance = gaussian
             elif distance == "laplace":
                 distance = laplace
-            elif distance == "kullback_leibler":
-                raise NotImplementedError("KL not refactored yet")
-                # TODO: Wrap KL in pytensor OP
-                # distance = KullbackLeibler(observed)
-                # if sum_stat != "identity":
-                #     _log.info(f"Automatically setting sum_stat to identity as expected by {distance}")
-                #     sum_stat = "identity"
             elif callable(distance):
                 distance = create_distance_op_from_fn(distance)
             else:
@@ -296,30 +275,6 @@ def gaussian(epsilon, obs_data, sim_data):
 def laplace(epsilon, obs_data, sim_data):
     """Laplace kernel."""
     return -pt.abs((obs_data - sim_data) / epsilon)
-
-
-class KullbackLeibler:
-    """Approximate Kullback-Leibler."""
-
-    def __init__(self, obs_data):
-        from scipy.spatial import cKDTree
-
-        if obs_data.ndim == 1:
-            obs_data = obs_data[:, None]
-        n, d = obs_data.shape
-        rho_d, _ = cKDTree(obs_data).query(obs_data, 2)
-        self.rho_d = rho_d[:, 1]
-        self.d_n = d / n
-        self.log_r = np.log(n / (n - 1))
-        self.obs_data = obs_data
-
-    def __call__(self, epsilon, obs_data, sim_data):
-        from scipy.spatial import cKDTree
-
-        if sim_data.ndim == 1:
-            sim_data = sim_data[:, None]
-        nu_d, _ = cKDTree(sim_data).query(self.obs_data, 1)
-        return self.d_n * np.sum(-np.log(nu_d / self.rho_d) / epsilon) + self.log_r
 
 
 def create_sum_stat_op_from_fn(fn):

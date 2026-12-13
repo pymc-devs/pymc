@@ -289,19 +289,6 @@ class TestSimulator:
             with pm.Model() as m:
                 sim = pm.Simulator("sim", self.normal_sim, 0, params=(1))
 
-    @pytest.mark.xfail(reason="KL not refactored")
-    def test_automatic_use_of_sort(self, seeded_test):
-        with pm.Model() as model:
-            s_k = pm.Simulator(
-                "s_k",
-                None,
-                params=None,
-                distance="kullback_leibler",
-                sum_stat="sort",
-                observed=self.data,
-            )
-        assert s_k.distribution.sum_stat is pm.distributions.simulator.identity
-
     def test_name_is_string_type(self, seeded_test):
         with self.SMABC_potential:
             assert not self.SMABC_potential.name
