@@ -2359,7 +2359,7 @@ class TestKroneckerNormalGradient:
                 unique_vars.append(var)
             covs_t.append(array_to_t[key])
 
-        input_vars = [value_t, mu_t, sigma_t] + unique_vars
+        input_vars = [value_t, mu_t, sigma_t, *unique_vars]
 
         with pm.Model():
             dist = pm.KroneckerNormal.dist(mu=mu_t, covs=covs_t, sigma=sigma_t)
@@ -2368,7 +2368,7 @@ class TestKroneckerNormalGradient:
         analytical = pytensor.grad(logp_value, input_vars)
         fn_logp = pytensor.function(input_vars, logp_value)
         fn_grad = pytensor.function(input_vars, analytical)
-        return fn_logp, fn_grad, [value, mu, sigma] + unique_arrays
+        return fn_logp, fn_grad, [value, mu, sigma, *unique_arrays]
 
     @staticmethod
     def _finite_difference(fn_logp, args, symmetric=(), eps=1e-6):
@@ -2476,15 +2476,13 @@ class TestKroneckerNormalGradient:
             C1_i = Q_i @ np.diag(S_i) @ Q_i.T
 
             K_minus_i = (
-                ft.reduce(np.kron, [covs[j] for j in others_idx])
-                if others_idx
-                else np.ones((1, 1))
+                ft.reduce(np.kron, [covs[j] for j in others_idx]) if others_idx else np.ones((1, 1))
             )
             n_i = covs[i].shape[0]
             N_minus_i = N // n_i
             # P[a, alpha, obs] with factor i leading (B.T is (N, n_obs)).
-            grid = B.T.reshape(tuple(dims) + (n_obs,))
-            order = [i] + others_idx + [n_factors]
+            grid = B.T.reshape((*tuple(dims), n_obs))
+            order = [i, *others_idx, n_factors]
             P = np.transpose(grid, order).reshape(n_i, N_minus_i, n_obs)
             # Z_g[a,b] = sum_{obs,beta} g[obs] * P[a,:,obs] @ K_minus_i @ P[b,:,obs]
             PK = np.tensordot(P, K_minus_i, axes=([1], [0]))  # (n_i, n_obs, N_minus_i)
@@ -2510,7 +2508,10 @@ class TestKroneckerNormalGradient:
             ana = np.asarray(ana)
             exp = np.asarray(exp)
             npt.assert_allclose(
-                ana, exp, rtol=rtol, atol=atol,
+                ana,
+                exp,
+                rtol=rtol,
+                atol=atol,
                 err_msg="analytical gradient does not match finite difference",
             )
             assert ana.shape == np.asarray(arg).shape, (
@@ -2527,8 +2528,7 @@ class TestKroneckerNormalGradient:
         rng = np.random.default_rng(0)
         mu = rng.standard_normal(N) * 0.1
         value = (
-            rng.standard_normal(N) * 0.1 if n_obs == 1
-            else rng.standard_normal((n_obs, N)) * 0.1
+            rng.standard_normal(N) * 0.1 if n_obs == 1 else rng.standard_normal((n_obs, N)) * 0.1
         )
         self._check_case(value, mu, sigma, covs)
 
@@ -2549,15 +2549,24 @@ class TestKroneckerNormalGradient:
         ref = self._dense_gradient_reference(value, mu, sigma, covs)
         # analytical: [grad_value, grad_mu, grad_sigma, *grad_covs]
         npt.assert_allclose(
-            np.asarray(analytical[0]), ref["value"], rtol=rtol, atol=atol,
+            np.asarray(analytical[0]),
+            ref["value"],
+            rtol=rtol,
+            atol=atol,
             err_msg="dense value gradient mismatch",
         )
         npt.assert_allclose(
-            np.asarray(analytical[1]), ref["mu"], rtol=rtol, atol=atol,
+            np.asarray(analytical[1]),
+            ref["mu"],
+            rtol=rtol,
+            atol=atol,
             err_msg="dense mean gradient mismatch",
         )
         npt.assert_allclose(
-            np.asarray(analytical[2]), ref["sigma"], rtol=rtol, atol=atol,
+            np.asarray(analytical[2]),
+            ref["sigma"],
+            rtol=rtol,
+            atol=atol,
             err_msg="dense noise gradient mismatch",
         )
         # Accumulate dense reference factor gradients for duplicate arrays
@@ -2573,7 +2582,10 @@ class TestKroneckerNormalGradient:
                 ref_covs_accum.append(np.asarray(gref, copy=True))
         for ana, exp in zip(analytical[3:], ref_covs_accum):
             npt.assert_allclose(
-                np.asarray(ana), np.asarray(exp), rtol=rtol, atol=atol,
+                np.asarray(ana),
+                np.asarray(exp),
+                rtol=rtol,
+                atol=atol,
                 err_msg="dense covariance-factor gradient mismatch",
             )
         # Shape preservation: value gradient matches the input shape.
@@ -2594,8 +2606,7 @@ class TestKroneckerNormalGradient:
         rng = np.random.default_rng(0)
         mu = rng.standard_normal(N) * 0.1
         value = (
-            rng.standard_normal(N) * 0.1 if n_obs == 1
-            else rng.standard_normal((n_obs, N)) * 0.1
+            rng.standard_normal(N) * 0.1 if n_obs == 1 else rng.standard_normal((n_obs, N)) * 0.1
         )
         self._check_against_dense(value, mu, sigma, covs)
 
@@ -2677,7 +2688,7 @@ class TestKroneckerNormalGradient:
         # Arbitrary factor count (D=3), noise included.
         np.random.seed(13)
         covs = [RandomPdMatrix(2), RandomPdMatrix(2), RandomPdMatrix(2)]
-        N = 2 ** 3
+        N = 2**3
         rng = np.random.default_rng(0)
         mu = rng.standard_normal(N) * 0.1
         value = rng.standard_normal((4, N)) * 0.1
@@ -2701,6 +2712,7 @@ class TestKroneckerNormalGradient:
             self._check_case(value, mu, 0.1, covs)
         finally:
             pytensor.config.mode = old_mode
+
     pymc_dist = _OrderedMultinomial
     pymc_dist_params = {"eta": 0, "cutpoints": np.array([-2, 0, 2]), "n": 1000}
     sizes_to_check = [None, (1), (4,), (3, 2)]

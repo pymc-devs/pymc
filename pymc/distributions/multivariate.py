@@ -20,9 +20,9 @@ import numpy as np
 import pytensor
 import pytensor.tensor as pt
 
+from pytensor.compile.builders import OpFromGraph
 from pytensor.graph import node_rewriter
 from pytensor.graph.basic import Variable
-from pytensor.compile.builders import OpFromGraph
 from pytensor.raise_op import Assert
 from pytensor.tensor import (
     TensorConstant,
@@ -1866,9 +1866,13 @@ class MatrixNormal(Continuous):
 
 
 def _kron_normal_pullback(
-    inputs, outputs, cotangents, covs, pos_to_unique,
+    inputs,
+    outputs,
+    cotangents,
+    covs,
+    pos_to_unique,
 ):
-    """Analytical gradient of the KroneckerNormal log-density.
+    r"""Analytical gradient of the KroneckerNormal log-density.
 
     Pullback callable for an :class:`OpFromGraph` wrapping the symbolic forward
     graph.  The gradient is derived analytically from the factor
@@ -1914,20 +1918,20 @@ def _kron_normal_pullback(
     # ``pos_to_unique``) so the returned gradient graph is a valid function of
     # the pullback ``inputs`` as required by ``OpFromGraph``.
     value_in, mu_in, sigma_in = inputs[0], inputs[1], inputs[2]
-    n_factors = len(covs)                  # with duplicates (closure list)
+    n_factors = len(covs)  # with duplicates (closure list)
 
     # Map each factor *position* (in the original ``covs`` list, duplicates
     # preserved) to its dummy input via ``pos_to_unique``.
     cov_pos = [inputs[pos_to_unique[3 + j]] for j in range(n_factors)]
 
     onedim = value_in.ndim == 1
-    val = value_in[None, :] if onedim else value_in   # (n_obs, N), n_obs == 1 if onedim
+    val = value_in[None, :] if onedim else value_in  # (n_obs, N), n_obs == 1 if onedim
     delta = val - mu_in
     n_obs = val.shape[0]  # symbolic: number of observations
 
     # Cotangent as a vector over observations.
     if g.ndim == 0:
-        g = pt.shape_padright(g)   # scalar -> (1,); only valid when n_obs == 1
+        g = pt.shape_padright(g)  # scalar -> (1,); only valid when n_obs == 1
     g_sum = pt.sum(g)
 
     # Eigendecompose each FACTOR POSITION (symbolic; small matrices).
@@ -1938,31 +1942,29 @@ def _kron_normal_pullback(
         Qs.append(Q)
     QTs = [pt.transpose(Q) for Q in Qs]
 
-    eigs = kron_diag(*eigs_sep)          # (N,)
-    sigma2 = sigma_in ** 2
+    eigs = kron_diag(*eigs_sep)  # (N,)
+    sigma2 = sigma_in**2
     eigs_tot = eigs + sigma2
 
     # b = K^{-1} delta, matrix-free via the eigenbasis and kron_dot.
-    qtd = kron_dot(QTs, delta.T)           # Q_total^T delta  (N, n_obs)
+    qtd = kron_dot(QTs, delta.T)  # Q_total^T delta  (N, n_obs)
     temp = qtd / eigs_tot[:, None]
-    b = kron_dot(Qs, temp)               # K^{-1} delta     (N, n_obs)
-    N = b.shape[0]                       # total dimension (symbolic)
+    b = kron_dot(Qs, temp)  # K^{-1} delta     (N, n_obs)
+    N = b.shape[0]  # total dimension (symbolic)
 
     # Mean gradient: sum_obs g[obs] * K^{-1} delta_obs.  (mu is shared.)
     grad_mu = pt.sum(b * g.dimshuffle(("x", 0)), axis=1)
 
     # Noise gradient: dL/dsigma = sigma * (sum_obs g||b||^2 - trace(K^-1)*sum g).
     trace_kinv = pt.sum(1.0 / eigs_tot)
-    grad_sigma = sigma_in * (
-        pt.sum(b * b * g.dimshuffle(("x", 0))) - trace_kinv * g_sum
-    )
+    grad_sigma = sigma_in * (pt.sum(b * b * g.dimshuffle(("x", 0))) - trace_kinv * g_sum)
 
     # Value gradient: per observation dL/dvalue[obs] = -g[obs] * K^{-1} delta_obs.
     # Preserve the input shape: (n_obs, N) for multi-observation values, (N,)
     # for a single 1-D observation.
-    grad_value = -(b * g.dimshuffle(("x", 0))).T   # (n_obs, N)
+    grad_value = -(b * g.dimshuffle(("x", 0))).T  # (n_obs, N)
     if onedim:
-        grad_value = grad_value[0]                 # (N,)
+        grad_value = grad_value[0]  # (N,)
 
     # Covariance-factor gradients, one per FACTOR POSITION (duplicates
     # preserved).  Each is computed with the complete original Kronecker
@@ -1999,14 +2001,14 @@ def _kron_normal_pullback(
         # full grid, move factor ``i`` to the leading axis, then flatten the
         # remaining factors so ``kron_dot(others, ...)`` applies them in the
         # matching order.
-        grid = pt.reshape(b, tuple(dims) + (n_obs,))          # (n_1,...,n_D, n_obs)
+        grid = pt.reshape(b, (*tuple(dims), n_obs))  # (n_1,...,n_D, n_obs)
         order = [i] + [j for j in range(n_factors) if j != i] + [n_factors]
-        grid_i = pt.transpose(grid, order)                    # (n_i, rest..., n_obs)
-        T = pt.reshape(grid_i, (n_i, N_minus_i, n_obs))       # T[a, alpha, obs]
-        M = pt.transpose(T, (1, 0, 2))                        # M[alpha, a, obs]
+        grid_i = pt.transpose(grid, order)  # (n_i, rest..., n_obs)
+        T = pt.reshape(grid_i, (n_i, N_minus_i, n_obs))  # T[a, alpha, obs]
+        M = pt.transpose(T, (1, 0, 2))  # M[alpha, a, obs]
         M2 = pt.reshape(M, (N_minus_i, n_i * n_obs))
-        V2 = kron_dot(others, M2)                             # K_{-i} M2
-        V = pt.reshape(V2, (N_minus_i, n_i, n_obs))           # V[alpha, b, obs]
+        V2 = kron_dot(others, M2)  # K_{-i} M2
+        V = pt.reshape(V2, (N_minus_i, n_i, n_obs))  # V[alpha, b, obs]
         Z_g = pt.einsum("iao,ibo,o->ab", M, V, g)
 
         grad_Ki = -0.5 * C1_i * g_sum + 0.5 * Z_g
@@ -2014,7 +2016,7 @@ def _kron_normal_pullback(
 
     # Per-position gradients for all_inputs = [value, mu, sigma] + covs
     # (duplicates preserved).
-    pos_grads = [grad_value, grad_mu, grad_sigma] + grad_covs
+    pos_grads = [grad_value, grad_mu, grad_sigma, *grad_covs]
 
     # Accumulate per-position contributions into the unique inputs, so that a
     # covariance factor passed more than once (e.g. ``covs=[K, K]``) has its
@@ -2241,7 +2243,7 @@ class KroneckerNormal(Continuous):
         # factor has repeated eigenvalues.  Duplicate inputs (e.g. two identical
         # covariance factors) are collapsed, and per-position gradient
         # contributions are accumulated in the pullback.
-        all_inputs = [value, mu, sigma] + list(covs)
+        all_inputs = [value, mu, sigma, *list(covs)]
         unique_inputs, pos_to_unique = _unique_inputs(all_inputs)
 
         def _pullback(inputs, outputs, cotangents):
