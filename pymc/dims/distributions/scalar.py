@@ -17,6 +17,7 @@ import pytensor.xtensor.random as ptxr
 
 from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.basic import xtensor_from_tensor
+from pytensor.xtensor.type import XTensorConstant
 
 import pymc.distributions as regular_dists
 
@@ -359,6 +360,22 @@ class InverseGamma(PositiveDimDistribution):
 
 @copy_docstring(regular_dists.Wald)
 class Wald(PositiveDimDistribution):
+    def __new__(cls, name, *args, alpha=0.0, default_transform=UNSET, observed=None, **kwargs):
+        if observed is None and default_transform is UNSET:
+            shift = as_xtensor(alpha)
+            # IntervalTransform currently supports only constant bounds.
+            if isinstance(shift, XTensorConstant) and np.any(shift.data != 0):
+                default_transform = IntervalTransform(shift, float("inf"))
+        return super().__new__(
+            cls,
+            name,
+            *args,
+            alpha=alpha,
+            default_transform=default_transform,
+            observed=observed,
+            **kwargs,
+        )
+
     xrv_op = ptxr.as_xrv(wald)
 
     @classmethod

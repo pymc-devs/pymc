@@ -344,9 +344,10 @@ class TestMatchesScipy:
         alpha.set_value(floatX([3.0, 7.0]))
         npt.assert_allclose(logp_fn(point), expected)
 
-    def test_wald_unshifted_transform(self):
+    @pytest.mark.parametrize("size", [None, 3])
+    def test_wald_unshifted_transform(self, size):
         with pm.Model() as model:
-            pm.Wald("x", mu=2.0)
+            pm.Wald("x", mu=2.0, size=size)
 
         npt.assert_allclose(model.initial_point()["x_log__"], np.log(2.0))
 

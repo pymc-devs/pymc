@@ -1123,8 +1123,11 @@ class Wald(PositiveContinuous):
 def wald_default_transform(op, rv):
     alpha = rv.owner.inputs[-1]
     # Preserve the log transform and value variable name for unshifted models.
-    if isinstance(alpha, TensorConstant) and np.all(alpha.data == 0):
-        return transforms.log
+    try:
+        if get_underlying_scalar_constant_value(alpha) == 0:
+            return transforms.log
+    except NotScalarConstantError:
+        pass
     return bounded_cont_transform(op, rv, (4, None))
 
 
