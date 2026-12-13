@@ -331,6 +331,25 @@ class TestMatchesScipy:
             lambda value, nu: st.chi2.logcdf(value, df=nu),
         )
 
+    def test_wald_shifted_transform(self):
+        with pm.Model() as model:
+            alpha = pm.Data("alpha", np.array([2.0, 5.0]))
+            x = pm.Wald("x", mu=1.0, alpha=alpha)
+
+        point = model.initial_point()
+        npt.assert_allclose(point[model.rvs_to_values[x].name], np.zeros(2))
+        logp_fn = model.compile_logp()
+        expected = st.invgauss.logpdf(1.0, mu=1.0) * 2
+        npt.assert_allclose(logp_fn(point), expected)
+        alpha.set_value(floatX([3.0, 7.0]))
+        npt.assert_allclose(logp_fn(point), expected)
+
+    def test_wald_unshifted_transform(self):
+        with pm.Model() as model:
+            pm.Wald("x", mu=2.0)
+
+        npt.assert_allclose(model.initial_point()["x_log__"], np.log(2.0))
+
     def test_wald_logp(self):
         check_logp(
             pm.Wald,

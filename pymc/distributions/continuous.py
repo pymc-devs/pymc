@@ -952,7 +952,7 @@ class Wald(PositiveContinuous):
     r"""
     Wald distribution.
 
-    The pdf of this distribution is
+    For zero shift, the pdf of this distribution is
 
     .. math::
 
@@ -982,8 +982,8 @@ class Wald(PositiveContinuous):
         plt.show()
 
     ========  =============================
-    Support   :math:`x \in (0, \infty)`
-    Mean      :math:`\mu`
+    Support   :math:`x \in (\alpha, \infty)`
+    Mean      :math:`\mu + \alpha`
     Variance  :math:`\dfrac{\mu^3}{\lambda}`
     ========  =============================
 
@@ -1003,7 +1003,8 @@ class Wald(PositiveContinuous):
     phi : tensor_like of float, optional
         Alternative shape parameter (phi > 0).
     alpha : tensor_like of float, default 0
-        Shift/location parameter (alpha >= 0).
+        Shift/location parameter (alpha >= 0). The default transform is a log
+        transform of the distance above this lower bound.
 
     Notes
     -----
@@ -1116,6 +1117,15 @@ class Wald(PositiveContinuous):
             alpha >= 0,
             msg="mu > 0, lam > 0, alpha >= 0",
         )
+
+
+@_default_transform.register(Wald)
+def wald_default_transform(op, rv):
+    alpha = rv.owner.inputs[-1]
+    # Preserve the log transform and value variable name for unshifted models.
+    if isinstance(alpha, TensorConstant) and np.all(alpha.data == 0):
+        return transforms.log
+    return bounded_cont_transform(op, rv, (4, None))
 
 
 class BetaClippedRV(BetaRV):
