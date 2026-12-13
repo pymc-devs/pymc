@@ -2287,7 +2287,405 @@ class TestKroneckerNormal(BaseTestDistributionRandom):
     ]
 
 
-class TestOrderedMultinomial(BaseTestDistributionRandom):
+class TestKroneckerNormalGradient:
+    """Regression tests for ``_kron_normal_pullback`` (analytical gradient).
+
+    Covers the two bugs fixed in the analytical gradient:
+
+    1. duplicate covariance factors (``covs=[K, K]``): the factor structure
+       (number of factors, total dimension, eigendecompositions and
+       per-factor gradients) is computed from the original ``covs`` list with
+       duplicates preserved, and only the final accumulation uses
+       ``_unique_inputs``/``pos_to_unique`` (chain rule for shared inputs).
+    2. per-observation value gradient: ``grad_value[obs] = -g[obs] * K^{-1}
+       delta[obs]`` preserves the input shape ``(n_obs, N)`` instead of being
+       replaced by the summed mean gradient.
+
+    Also covers repeated eigenvalues, arbitrary factor counts, noise and
+    multiple observations, verified against finite differences and an
+    independent full-matrix reference.
+    """
+
+    @staticmethod
+    def _build_graph(value, mu, sigma, covs):
+        """Compile analytical-gradient and logp functions.
+
+        One symbolic tensor is created per unique input array (by identity),
+        so ``covs=[K, K]`` reuses the same tensor for both factor positions
+        and the pullback must accumulate both contributions (chain rule).
+        """
+
+        def input_var(name, arr):
+            arr = np.asarray(arr, dtype="float64")
+            if arr.ndim == 0:
+                return pt.dscalar(name)
+            if arr.ndim == 1:
+                return pt.dvector(name)
+            return pt.dmatrix(name)
+
+        value_t = input_var("value", value)
+        mu_t = input_var("mu", mu)
+        sigma_t = input_var("sigma", sigma)
+
+        # Map each unique input array (by identity) to a single symbolic
+        # tensor.  Duplicate arrays (e.g. ``covs=[K, K]``) share one tensor,
+        # which forces the pullback to accumulate both gradient contributions
+        # through ``pos_to_unique`` instead of returning two independent ones.
+        array_to_t = {}
+        unique_arrays = []
+        unique_vars = []
+        covs_t = []
+        for c in covs:
+            key = id(c)
+            if key not in array_to_t:
+                var = input_var(f"cov{len(unique_arrays)}", c)
+                array_to_t[key] = var
+                unique_arrays.append(c)
+                unique_vars.append(var)
+            covs_t.append(array_to_t[key])
+
+        input_vars = [value_t, mu_t, sigma_t] + unique_vars
+
+        with pm.Model():
+            dist = pm.KroneckerNormal.dist(mu=mu_t, covs=covs_t, sigma=sigma_t)
+            logp_value = logp(dist, value_t).sum()
+
+        analytical = pytensor.grad(logp_value, input_vars)
+        fn_logp = pytensor.function(input_vars, logp_value)
+        fn_grad = pytensor.function(input_vars, analytical)
+        return fn_logp, fn_grad, [value, mu, sigma] + unique_arrays
+
+    @staticmethod
+    def _finite_difference(fn_logp, args, symmetric=(), eps=1e-6):
+        args = [np.array(a, dtype="float64", copy=True) for a in args]
+        symmetric = set(symmetric)
+        grads = []
+        for ai, arg in enumerate(args):
+            grad = np.zeros_like(arg)
+            if ai in symmetric and arg.ndim == 2:
+                # Covariance factors are symmetric: perturb symmetric pairs so
+                # the matrix stays symmetric.  For an off-diagonal pair the
+                # independent parameter is k = K[i,j] = K[j,i]; moving both
+                # entries by eps changes k by eps, whose directional derivative
+                # is 2*M[i,j], so we divide by 4*eps to recover the gradient
+                # matrix entry M[i,j] (the diagonal is divided by 2*eps).
+                n = arg.shape[0]
+                for i in range(n):
+                    for j in range(i, n):
+                        old = float(arg[i, j])
+                        arg[i, j] = old + eps
+                        if i != j:
+                            arg[j, i] = old + eps
+                        f_plus = float(fn_logp(*args))
+                        arg[i, j] = old - eps
+                        if i != j:
+                            arg[j, i] = old - eps
+                        f_minus = float(fn_logp(*args))
+                        arg[i, j] = old
+                        if i != j:
+                            arg[j, i] = old
+                        denom = 4.0 * eps if i != j else 2.0 * eps
+                        deriv = (f_plus - f_minus) / denom
+                        grad[i, j] = deriv
+                        if i != j:
+                            grad[j, i] = deriv
+            else:
+                it = np.nditer(arg, flags=["multi_index"], op_flags=["readwrite"])
+                while not it.finished:
+                    idx = it.multi_index
+                    old = float(arg[idx])
+                    arg[idx] = old + eps
+                    f_plus = float(fn_logp(*args))
+                    arg[idx] = old - eps
+                    f_minus = float(fn_logp(*args))
+                    arg[idx] = old
+                    grad[idx] = (f_plus - f_minus) / (2.0 * eps)
+                    it.iternext()
+            grads.append(grad)
+        return grads
+
+    @staticmethod
+    def _dense_gradient_reference(value, mu, sigma, covs, g=None):
+        """Independent dense (full N x N) analytical gradient reference.
+
+        Forms the full covariance explicitly with dense numpy linear algebra
+        (``np.kron``, ``np.linalg.inv``, explicit matmul) instead of
+        ``kron_dot`` or the pullback's factor-layout reshaping.  Returns a
+        dict with keys ``value``, ``mu``, ``sigma`` and ``covs`` (a list of
+        per-factor gradients).  ``g`` is the cotangent over observations
+        (defaults to ones).
+        """
+        value = np.asarray(value, dtype="float64")
+        mu = np.asarray(mu, dtype="float64")
+        sigma = float(sigma)
+        covs = [np.asarray(c, dtype="float64") for c in covs]
+        n_factors = len(covs)
+        n_obs = 1 if value.ndim == 1 else value.shape[0]
+        val = value[None, :] if value.ndim == 1 else value
+        delta = val - mu  # (n_obs, N)
+        N = delta.shape[1]
+
+        if g is None:
+            g = np.ones(n_obs)
+        g = np.asarray(g, dtype="float64")
+        g_sum = float(g.sum())
+
+        # Full covariance (explicit N x N).
+        K_full = ft.reduce(np.kron, covs)
+        K_full = K_full + sigma**2 * np.eye(N)
+        S = np.linalg.inv(K_full)
+        tr_S = float(np.trace(S))
+
+        # b[obs] = S @ delta[obs]  -> (n_obs, N); S symmetric so B = delta @ S.
+        B = delta @ S  # (n_obs, N)
+
+        grad_value = -(B * g[:, None])  # (n_obs, N)
+        if value.ndim == 1:
+            grad_value = grad_value[0]  # (N,), matches a 1-D value input
+        grad_mu = (B * g[:, None]).sum(axis=0)  # (N,)
+        grad_sigma = sigma * (np.sum(B * B * g[:, None]) - tr_S * g_sum)
+
+        # Per-factor gradients; form K_{-i} explicitly (dense), no kron_dot.
+        dims = [c.shape[0] for c in covs]
+        grad_covs = []
+        for i in range(n_factors):
+            w_i, Q_i = np.linalg.eigh(covs[i])
+            others_idx = [j for j in range(n_factors) if j != i]
+            eigs_minus_i = (
+                ft.reduce(np.kron, [np.linalg.eigh(covs[j])[0] for j in others_idx])
+                if others_idx
+                else np.array([1.0])
+            )
+            denom = w_i[:, None] * eigs_minus_i[None, :] + sigma**2
+            S_i = (eigs_minus_i[None, :] / denom).sum(axis=1)
+            C1_i = Q_i @ np.diag(S_i) @ Q_i.T
+
+            K_minus_i = (
+                ft.reduce(np.kron, [covs[j] for j in others_idx])
+                if others_idx
+                else np.ones((1, 1))
+            )
+            n_i = covs[i].shape[0]
+            N_minus_i = N // n_i
+            # P[a, alpha, obs] with factor i leading (B.T is (N, n_obs)).
+            grid = B.T.reshape(tuple(dims) + (n_obs,))
+            order = [i] + others_idx + [n_factors]
+            P = np.transpose(grid, order).reshape(n_i, N_minus_i, n_obs)
+            # Z_g[a,b] = sum_{obs,beta} g[obs] * P[a,:,obs] @ K_minus_i @ P[b,:,obs]
+            PK = np.tensordot(P, K_minus_i, axes=([1], [0]))  # (n_i, n_obs, N_minus_i)
+            Z_g = np.einsum("aob,cbo,o->ac", PK, P, g)  # (n_i, n_i)
+
+            grad_covs.append(-0.5 * C1_i * g_sum + 0.5 * Z_g)
+
+        return {
+            "value": grad_value,
+            "mu": grad_mu,
+            "sigma": np.asarray(grad_sigma),
+            "covs": grad_covs,
+        }
+
+    def _check_case(self, value, mu, sigma, covs, rtol=1e-3, atol=1e-6):
+        fn_logp, fn_grad, args = self._build_graph(value, mu, sigma, covs)
+        analytical = fn_grad(*args)
+        # Covariance factors are symmetric matrices; finite differences must
+        # perturb symmetric pairs together to match the symmetric gradient.
+        symmetric = tuple(range(3, 3 + len(covs)))
+        expected = self._finite_difference(fn_logp, args, symmetric=symmetric)
+        for ana, exp, arg in zip(analytical, expected, args):
+            ana = np.asarray(ana)
+            exp = np.asarray(exp)
+            npt.assert_allclose(
+                ana, exp, rtol=rtol, atol=atol,
+                err_msg="analytical gradient does not match finite difference",
+            )
+            assert ana.shape == np.asarray(arg).shape, (
+                f"gradient shape {ana.shape} does not match input shape {arg.shape}"
+            )
+
+    @pytest.mark.parametrize("n_obs", [1, 4])
+    @pytest.mark.parametrize("sigma", [0.0, 0.1])
+    def test_kroneckernormal_gradient_matches_finite_difference(self, n_obs, sigma):
+        np.random.seed(7)
+        n1, n2 = 2, 3
+        N = n1 * n2
+        covs = [RandomPdMatrix(n1), RandomPdMatrix(n2)]
+        rng = np.random.default_rng(0)
+        mu = rng.standard_normal(N) * 0.1
+        value = (
+            rng.standard_normal(N) * 0.1 if n_obs == 1
+            else rng.standard_normal((n_obs, N)) * 0.1
+        )
+        self._check_case(value, mu, sigma, covs)
+
+    def test_kroneckernormal_gradient_value_shape_one_obs_2d(self):
+        # Explicit 2-D ``value`` with a single observation, shape (1, N).
+        np.random.seed(7)
+        n1, n2 = 2, 3
+        N = n1 * n2
+        covs = [RandomPdMatrix(n1), RandomPdMatrix(n2)]
+        rng = np.random.default_rng(0)
+        mu = rng.standard_normal(N) * 0.1
+        value = rng.standard_normal((1, N)) * 0.1
+        self._check_case(value, mu, 0.1, covs)
+
+    def _check_against_dense(self, value, mu, sigma, covs, rtol=1e-3, atol=1e-6):
+        fn_logp, fn_grad, args = self._build_graph(value, mu, sigma, covs)
+        analytical = fn_grad(*args)
+        ref = self._dense_gradient_reference(value, mu, sigma, covs)
+        # analytical: [grad_value, grad_mu, grad_sigma, *grad_covs]
+        npt.assert_allclose(
+            np.asarray(analytical[0]), ref["value"], rtol=rtol, atol=atol,
+            err_msg="dense value gradient mismatch",
+        )
+        npt.assert_allclose(
+            np.asarray(analytical[1]), ref["mu"], rtol=rtol, atol=atol,
+            err_msg="dense mean gradient mismatch",
+        )
+        npt.assert_allclose(
+            np.asarray(analytical[2]), ref["sigma"], rtol=rtol, atol=atol,
+            err_msg="dense noise gradient mismatch",
+        )
+        # Accumulate dense reference factor gradients for duplicate arrays
+        # (chain rule), matching analytical's one gradient per unique factor.
+        ref_covs_accum = []
+        seen = {}
+        for c, gref in zip(covs, ref["covs"]):
+            key = id(c)
+            if key in seen:
+                ref_covs_accum[seen[key]] = ref_covs_accum[seen[key]] + np.asarray(gref)
+            else:
+                seen[key] = len(ref_covs_accum)
+                ref_covs_accum.append(np.asarray(gref, copy=True))
+        for ana, exp in zip(analytical[3:], ref_covs_accum):
+            npt.assert_allclose(
+                np.asarray(ana), np.asarray(exp), rtol=rtol, atol=atol,
+                err_msg="dense covariance-factor gradient mismatch",
+            )
+        # Shape preservation: value gradient matches the input shape.
+        assert np.asarray(analytical[0]).shape == np.asarray(value).shape, (
+            f"grad_value shape {np.asarray(analytical[0]).shape} "
+            f"does not match value shape {np.asarray(value).shape}"
+        )
+
+    @pytest.mark.parametrize("n_obs", [1, 4])
+    @pytest.mark.parametrize("sigma", [0.0, 0.1])
+    def test_kroneckernormal_gradient_matches_dense_reference(self, n_obs, sigma):
+        # Independent full-matrix (dense) reference, distinct from finite
+        # differences and from the pullback's kron_dot layout.
+        np.random.seed(11)
+        n1, n2 = 2, 3
+        N = n1 * n2
+        covs = [RandomPdMatrix(n1), RandomPdMatrix(n2)]
+        rng = np.random.default_rng(0)
+        mu = rng.standard_normal(N) * 0.1
+        value = (
+            rng.standard_normal(N) * 0.1 if n_obs == 1
+            else rng.standard_normal((n_obs, N)) * 0.1
+        )
+        self._check_against_dense(value, mu, sigma, covs)
+
+    def test_kroneckernormal_gradient_duplicate_factors_dense(self):
+        # Duplicate factors against the dense reference: exercises chain-rule
+        # accumulation (both occurrences contribute to the shared K gradient).
+        np.random.seed(3)
+        n = 2
+        N = n * n
+        K = RandomPdMatrix(n)
+        sigma = 0.1
+        rng = np.random.default_rng(0)
+        mu = rng.standard_normal(N) * 0.1
+        value = rng.standard_normal(N) * 0.1
+        self._check_against_dense(value, mu, sigma, [K, K])
+
+    def test_kroneckernormal_gradient_duplicate_factors(self):
+        # Bug 1: same factor passed twice, ``covs=[K, K]``.
+        np.random.seed(3)
+        n = 2
+        N = n * n
+        K = RandomPdMatrix(n)
+        sigma = 0.1
+        rng = np.random.default_rng(0)
+        mu = rng.standard_normal(N) * 0.1
+        value = rng.standard_normal(N) * 0.1
+        # Differentiating wrt the shared factor once; the pullback
+        # accumulates the chain-rule contribution of both occurrences.
+        self._check_case(value, mu, sigma, [K, K])
+
+    def test_kroneckernormal_gradient_duplicate_factors_multi_obs(self):
+        # Bug 1 combined with multiple observations, shape (4, N).
+        np.random.seed(11)
+        n = 2
+        N = n * n
+        K = RandomPdMatrix(n)
+        sigma = 0.1
+        rng = np.random.default_rng(0)
+        mu = rng.standard_normal(N) * 0.1
+        value = rng.standard_normal((4, N)) * 0.1
+        self._check_case(value, mu, sigma, [K, K])
+
+    def test_kroneckernormal_gradient_repeated_eigenvalues(self):
+        # Factor with a repeated eigenvalue must stay finite and match FD.
+        np.random.seed(5)
+        n = 3
+        m = 2
+        N = n * m
+        rng = np.random.default_rng(0)
+        A = rng.standard_normal((n, n))
+        Q, _ = np.linalg.qr(A)
+        eigs = np.array([1.0, 1.0, 2.0])  # repeated eigenvalue
+        K_repeated = (Q * eigs) @ Q.T
+        covs = [K_repeated, RandomPdMatrix(m)]
+        mu = rng.standard_normal(N) * 0.1
+        value = rng.standard_normal(N) * 0.1
+        self._check_case(value, mu, 0.1, covs)
+
+    @pytest.mark.parametrize("gap", [1e-6, 1e-9])
+    def test_kroneckernormal_gradient_near_repeated_eigenvalues(self, gap):
+        # Near-repeated eigenvalues must stay finite and match FD.  The
+        # pullback never differentiates through eigenvectors, so small
+        # eigenvalue gaps must not destabilize the gradient.
+        np.random.seed(5)
+        n = 3
+        m = 2
+        N = n * m
+        rng = np.random.default_rng(0)
+        A = rng.standard_normal((n, n))
+        Q, _ = np.linalg.qr(A)
+        eigs = np.array([1.0, 1.0 + gap, 2.0])  # near-repeated eigenvalue
+        K_near = (Q * eigs) @ Q.T
+        covs = [K_near, RandomPdMatrix(m)]
+        mu = rng.standard_normal(N) * 0.1
+        value = rng.standard_normal(N) * 0.1
+        self._check_case(value, mu, 0.1, covs)
+
+    def test_kroneckernormal_gradient_three_factors(self):
+        # Arbitrary factor count (D=3), noise included.
+        np.random.seed(13)
+        covs = [RandomPdMatrix(2), RandomPdMatrix(2), RandomPdMatrix(2)]
+        N = 2 ** 3
+        rng = np.random.default_rng(0)
+        mu = rng.standard_normal(N) * 0.1
+        value = rng.standard_normal((4, N)) * 0.1
+        self._check_case(value, mu, 0.1, covs)
+
+    def test_kroneckernormal_gradient_numba(self):
+        import importlib.util
+
+        if importlib.util.find_spec("numba") is None:
+            pytest.skip("numba not installed")
+        old_mode = pytensor.config.mode
+        pytensor.config.mode = "NUMBA"
+        try:
+            np.random.seed(7)
+            n1, n2 = 2, 3
+            N = n1 * n2
+            covs = [RandomPdMatrix(n1), RandomPdMatrix(n2)]
+            rng = np.random.default_rng(0)
+            mu = rng.standard_normal(N) * 0.1
+            value = rng.standard_normal((4, N)) * 0.1
+            self._check_case(value, mu, 0.1, covs)
+        finally:
+            pytensor.config.mode = old_mode
     pymc_dist = _OrderedMultinomial
     pymc_dist_params = {"eta": 0, "cutpoints": np.array([-2, 0, 2]), "n": 1000}
     sizes_to_check = [None, (1), (4,), (3, 2)]

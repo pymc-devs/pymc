@@ -22,6 +22,7 @@ import pytensor.tensor as pt
 
 from pytensor.graph import node_rewriter
 from pytensor.graph.basic import Variable
+from pytensor.compile.builders import OpFromGraph
 from pytensor.raise_op import Assert
 from pytensor.tensor import (
     TensorConstant,
@@ -1864,6 +1865,189 @@ class MatrixNormal(Continuous):
         return norm - 0.5 * trquaddist - m * half_collogdet - n * half_rowlogdet
 
 
+def _kron_normal_pullback(
+    inputs, outputs, cotangents, covs, pos_to_unique,
+):
+    """Analytical gradient of the KroneckerNormal log-density.
+
+    Pullback callable for an :class:`OpFromGraph` wrapping the symbolic forward
+    graph.  The gradient is derived analytically from the factor
+    eigendecompositions, so eigenvectors are **never differentiated**.  The
+    gradient is therefore finite even when a covariance factor has repeated
+    eigenvalues (the failure mode of differentiating through
+    ``pt.linalg.eigh``/``EighGrad``).
+
+    ``pos_to_unique[j]`` is the index of ``all_inputs[j]`` (with
+    ``all_inputs = [value, mu, sigma] + list(covs)``) in the list of unique
+    inputs.  Per-position gradient contributions are summed for inputs that
+    occur more than once (e.g. ``covs=[K, K]``), implementing the chain rule
+    for shared variables.
+
+    .. math::
+        \\frac{\\partial L}{\\partial K_i}
+        = -0.5 \\, n_{obs} \\, C1_i + 0.5 \\, \\sum_{obs} C2_i(obs)
+
+    with
+
+        C1_i = Q_i diag(S_i) Q_i^T,
+        S_i[m] = \\sum_q \\frac{eigs_{-i}[q]}{w_i[m] \\, eigs_{-i}[q] + \\sigma^2},
+
+        C2_i(obs) = B_i(obs) \\, (\\otimes_{j \\ne i} K_j) \\, B_i(obs)^T,
+        B_i(obs) = reshape(K^{-1} \\delta_{obs}, (n_i, N/n_i)).
+
+    All Kronecker products are applied matrix-free via :func:`kron_dot`, so the
+    full :math:`N \\times N` covariance and its inverse are never formed.
+
+    Every tensor appearing in the returned gradient graph is taken from
+    ``inputs`` (the inner graph's inputs in the order
+    ``[value, mu, sigma] + <unique covariance factors>``), so the result is a
+    valid graph of the pullback inputs as required by ``OpFromGraph``.
+    ``covs`` is the original factor list passed to ``logp`` with duplicates
+    preserved; it determines the factor structure only.
+    """
+    (g,) = cotangents
+    # ``inputs`` are the inner graph's dummy nominal variables in the order
+    # ``[value, mu, sigma] + <unique covariance factors>`` (see ``logp``).
+    # ``covs`` is the original factor list passed to ``logp`` with duplicates
+    # preserved; it determines the factor structure only.  Every tensor below
+    # is taken from the dummy inputs (mapped per factor position via
+    # ``pos_to_unique``) so the returned gradient graph is a valid function of
+    # the pullback ``inputs`` as required by ``OpFromGraph``.
+    value_in, mu_in, sigma_in = inputs[0], inputs[1], inputs[2]
+    n_factors = len(covs)                  # with duplicates (closure list)
+
+    # Map each factor *position* (in the original ``covs`` list, duplicates
+    # preserved) to its dummy input via ``pos_to_unique``.
+    cov_pos = [inputs[pos_to_unique[3 + j]] for j in range(n_factors)]
+
+    onedim = value_in.ndim == 1
+    val = value_in[None, :] if onedim else value_in   # (n_obs, N), n_obs == 1 if onedim
+    delta = val - mu_in
+    n_obs = val.shape[0]  # symbolic: number of observations
+
+    # Cotangent as a vector over observations.
+    if g.ndim == 0:
+        g = pt.shape_padright(g)   # scalar -> (1,); only valid when n_obs == 1
+    g_sum = pt.sum(g)
+
+    # Eigendecompose each FACTOR POSITION (symbolic; small matrices).
+    eigs_sep, Qs = [], []
+    for K in cov_pos:
+        w, Q = eigh(K)
+        eigs_sep.append(w)
+        Qs.append(Q)
+    QTs = [pt.transpose(Q) for Q in Qs]
+
+    eigs = kron_diag(*eigs_sep)          # (N,)
+    sigma2 = sigma_in ** 2
+    eigs_tot = eigs + sigma2
+
+    # b = K^{-1} delta, matrix-free via the eigenbasis and kron_dot.
+    qtd = kron_dot(QTs, delta.T)           # Q_total^T delta  (N, n_obs)
+    temp = qtd / eigs_tot[:, None]
+    b = kron_dot(Qs, temp)               # K^{-1} delta     (N, n_obs)
+    N = b.shape[0]                       # total dimension (symbolic)
+
+    # Mean gradient: sum_obs g[obs] * K^{-1} delta_obs.  (mu is shared.)
+    grad_mu = pt.sum(b * g.dimshuffle(("x", 0)), axis=1)
+
+    # Noise gradient: dL/dsigma = sigma * (sum_obs g||b||^2 - trace(K^-1)*sum g).
+    trace_kinv = pt.sum(1.0 / eigs_tot)
+    grad_sigma = sigma_in * (
+        pt.sum(b * b * g.dimshuffle(("x", 0))) - trace_kinv * g_sum
+    )
+
+    # Value gradient: per observation dL/dvalue[obs] = -g[obs] * K^{-1} delta_obs.
+    # Preserve the input shape: (n_obs, N) for multi-observation values, (N,)
+    # for a single 1-D observation.
+    grad_value = -(b * g.dimshuffle(("x", 0))).T   # (n_obs, N)
+    if onedim:
+        grad_value = grad_value[0]                 # (N,)
+
+    # Covariance-factor gradients, one per FACTOR POSITION (duplicates
+    # preserved).  Each is computed with the complete original Kronecker
+    # structure: ``eigs_minus_i`` includes every other factor position, the
+    # reshape dimensions include every factor position, and ``others`` applies
+    # every other factor position.  Only afterwards are the positional
+    # gradients accumulated into unique inputs via ``pos_to_unique``.
+    dims = [cov_pos[j].shape[0] for j in range(n_factors)]
+
+    grad_covs = []
+    for i in range(n_factors):
+        w_i = eigs_sep[i]
+        Q_i = Qs[i]
+        eigs_minus_i_list = [eigs_sep[j] for j in range(n_factors) if j != i]
+        if eigs_minus_i_list:
+            eigs_minus_i = kron_diag(*eigs_minus_i_list)
+        else:
+            eigs_minus_i = pt.shape_padright(pt.constant(1.0))  # empty product = 1
+
+        # C1_i = Q_i diag(S_i) Q_i^T,
+        # S_i[m] = sum_q eigs_minus_i[q] / (w_i[m] eigs_minus_i[q] + sigma2)
+        denom = w_i.dimshuffle((0, "x")) * eigs_minus_i.dimshuffle(("x", 0)) + sigma2
+        S_i = pt.sum(eigs_minus_i.dimshuffle(("x", 0)) / denom, axis=1)
+        C1_i = Q_i @ pt.diag(S_i) @ Q_i.T
+
+        # Z_g[a,b] = sum_obs g[obs] * C2_i(obs)[a,b],
+        # C2_i(obs) = B_i(obs) (x_{j!=i} K_j) B_i(obs)^T,
+        # B_i(obs) = reshape(b[:, obs], (n_i, N/n_i)).
+        n_i = cov_pos[i].shape[0]
+        N_minus_i = N // n_i
+        others = [cov_pos[j] for j in range(n_factors) if j != i]
+        # ``b`` is laid out as the flattened Kronecker grid with factor 0 the
+        # slowest index (matching ``kron_diag`` / ``np.kron``).  Reshape to the
+        # full grid, move factor ``i`` to the leading axis, then flatten the
+        # remaining factors so ``kron_dot(others, ...)`` applies them in the
+        # matching order.
+        grid = pt.reshape(b, tuple(dims) + (n_obs,))          # (n_1,...,n_D, n_obs)
+        order = [i] + [j for j in range(n_factors) if j != i] + [n_factors]
+        grid_i = pt.transpose(grid, order)                    # (n_i, rest..., n_obs)
+        T = pt.reshape(grid_i, (n_i, N_minus_i, n_obs))       # T[a, alpha, obs]
+        M = pt.transpose(T, (1, 0, 2))                        # M[alpha, a, obs]
+        M2 = pt.reshape(M, (N_minus_i, n_i * n_obs))
+        V2 = kron_dot(others, M2)                             # K_{-i} M2
+        V = pt.reshape(V2, (N_minus_i, n_i, n_obs))           # V[alpha, b, obs]
+        Z_g = pt.einsum("iao,ibo,o->ab", M, V, g)
+
+        grad_Ki = -0.5 * C1_i * g_sum + 0.5 * Z_g
+        grad_covs.append(grad_Ki)
+
+    # Per-position gradients for all_inputs = [value, mu, sigma] + covs
+    # (duplicates preserved).
+    pos_grads = [grad_value, grad_mu, grad_sigma] + grad_covs
+
+    # Accumulate per-position contributions into the unique inputs, so that a
+    # covariance factor passed more than once (e.g. ``covs=[K, K]``) has its
+    # gradient contributions summed (chain rule).
+    n_unique = max(pos_to_unique) + 1 if pos_to_unique else 0
+    unique_grad = [None] * n_unique
+    for j, g_j in enumerate(pos_grads):
+        u = pos_to_unique[j]
+        if unique_grad[u] is None:
+            unique_grad[u] = g_j
+        else:
+            unique_grad[u] = unique_grad[u] + g_j
+
+    return unique_grad
+
+
+def _unique_inputs(inputs):
+    """Order-preserving unique-ification of inputs.
+
+    Returns ``(unique_inputs, pos_to_unique)`` where ``pos_to_unique[i]`` is the
+    index of ``inputs[i]`` within ``unique_inputs``.
+    """
+    unique_inputs = []
+    pos_to_unique = []
+    index_of = {}
+    for i, v in enumerate(inputs):
+        if v not in index_of:
+            index_of[v] = len(unique_inputs)
+            unique_inputs.append(v)
+        pos_to_unique.append(index_of[v])
+    return unique_inputs, pos_to_unique
+
+
 class KroneckerNormalRV(SymbolicMVNormalUsedInternally):
     ndim_supp = 1
     _print_name = ("KroneckerNormal", "\\operatorname{KroneckerNormal}")
@@ -2025,13 +2209,9 @@ class KroneckerNormal(Continuous):
         # Computes the quadratic (x-mu)^T @ K^-1 @ (x-mu) and log(det(K))
         if value.ndim > 2 or value.ndim == 0:
             raise ValueError(f"Invalid dimension for value: {value.ndim}")
-        if value.ndim == 1:
-            onedim = True
-            value = value[None, :]
-        else:
-            onedim = False
-
-        delta = value - mu
+        onedim = value.ndim == 1
+        val = value[None, :] if onedim else value
+        delta = val - mu
 
         eigh_iterable = map(eigh, covs)
         eigs_sep, Qs = zip(*eigh_iterable)  # Unzip
@@ -2040,7 +2220,7 @@ class KroneckerNormal(Continuous):
 
         eigs_sep = list(map(pt.as_tensor_variable, eigs_sep))
         eigs = kron_diag(*eigs_sep)  # Combine separate eigs
-        eigs += sigma**2
+        eigs = eigs + sigma**2
         N = eigs.shape[0]
 
         sqrt_quad = kron_dot(QTs, delta.T)
@@ -2053,7 +2233,27 @@ class KroneckerNormal(Continuous):
             quad = quad[0]
 
         a = -(quad + logdet + N * pt.log(2 * np.pi)) / 2.0
-        return a
+
+        # The forward graph above uses only numba-compatible primitives
+        # (``eigh``, ``kron_diag``/``kron_dot``).  Its reverse mode is replaced
+        # by the analytical, matrix-free ``_kron_normal_pullback``, which never
+        # differentiates through eigenvectors and stays finite when a covariance
+        # factor has repeated eigenvalues.  Duplicate inputs (e.g. two identical
+        # covariance factors) are collapsed, and per-position gradient
+        # contributions are accumulated in the pullback.
+        all_inputs = [value, mu, sigma] + list(covs)
+        unique_inputs, pos_to_unique = _unique_inputs(all_inputs)
+
+        def _pullback(inputs, outputs, cotangents):
+            return _kron_normal_pullback(
+                inputs=inputs,
+                outputs=outputs,
+                cotangents=cotangents,
+                covs=list(covs),
+                pos_to_unique=pos_to_unique,
+            )
+
+        return OpFromGraph(unique_inputs, [a], pullback=_pullback)(*unique_inputs)
 
 
 class CARRV(RandomVariable):
