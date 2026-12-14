@@ -2558,23 +2558,33 @@ def test_car_rng_fn(sparse):
     assert p > delta
 
 
-def test_mvnormal_no_cholesky_in_model_logp():
-    """
-    Test MvNormal likelihood when using Cholesky factor parameterization does not unnecessarily
-    recompute the cholesky factorization
-    Reversion test of #6717
-    """
+@pytest.mark.parametrize("weighted", [False, True], ids=["direct", "weighted"])
+@pytest.mark.parametrize("freeze", [False, True])
+def test_mvnormal_no_cholesky_in_model_logp(weighted, freeze):
+    """Reuse the supplied Cholesky factor in the logp and its derivatives (#6717)."""
     with pm.Model() as m:
         batch_size = 10
         n = 3
-        sd_dist = pm.HalfNormal.dist(shape=n)
-        chol, corr, sigmas = pm.LKJCholeskyCov("cov", n=n, eta=1, sd_dist=sd_dist)
+        chol, _, _ = pm.LKJCholeskyCov("cov", n=n, eta=1, sd_dist=pm.HalfNormal.dist(shape=n))
+        if weighted:
+            # Wrap a weighted sum of two LKJ Cholesky factors in a Deterministic.
+            # Check that MvNormal can reuse the factor after the view is removed.
+            right, _, _ = pm.LKJCholeskyCov(
+                "right", n=n, eta=1, sd_dist=pm.HalfNormal.dist(shape=n)
+            )
+            weight = pm.Beta("weight", 2, 2)
+            chol = pm.Deterministic("chol", weight * chol + (1 - weight) * right)
+        else:
+            chol = pt.broadcast_to(chol, (batch_size, n, n))
         mu = np.zeros(n)
         data = np.ones((batch_size, n))
-        pm.MvNormal("y", mu=mu, chol=pt.broadcast_to(chol, (batch_size, n, n)), observed=data)
+        pm.MvNormal("y", mu=mu, chol=chol, observed=data)
+
+    if freeze:
+        m = pm.model.transform.freeze_dims_and_data(m)
 
     contains_cholesky_op = lambda fgraph: any(  # noqa: E731
-        isinstance(node.op, Cholesky) for node in fgraph.apply_nodes
+        isinstance(getattr(node.op, "core_op", node.op), Cholesky) for node in fgraph.apply_nodes
     )
 
     logp = m.compile_logp()
@@ -2593,7 +2603,7 @@ def test_mvnormal_no_cholesky_in_model_logp():
 def test_wishart_no_cholesky_in_model_logp():
     """The Cholesky-based Wishart logp must not retain a Cholesky op for free RVs.
 
-    The default ``CholeskyCovTransform`` produces ``L @ L.T`` with ``L`` tagged as
+    The default ``CholeskyCovTransform`` produces ``L @ L.T`` and declares ``L``
     lower-triangular, so PyTensor's ``cholesky_ldotlt`` rewrite folds the apparent
     ``cholesky(L @ L.T)`` round trip in ``Wishart.logp`` back to ``L``. This test
     locks in that property; if it fails the architecture has degraded and a custom

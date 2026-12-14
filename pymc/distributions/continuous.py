@@ -49,11 +49,11 @@ from pytensor.tensor.random.basic import (
 )
 from pytensor.tensor.random.op import RandomVariable
 from pytensor.tensor.random.utils import normalize_size_param
-from pytensor.tensor.variable import TensorConstant, TensorVariable
+from pytensor.tensor.variable import TensorVariable
 
 from pymc.distributions.custom import CustomDist
 from pymc.logprob.abstract import _logprob_helper
-from pymc.logprob.basic import TensorLike, icdf
+from pymc.logprob.basic import TensorLike, icdf, logccdf, logcdf
 from pymc.pytensorf import normalize_rng_param
 
 try:
@@ -320,13 +320,13 @@ class Uniform(BoundedContinuous):
 
     def logcdf(value, lower, upper):
         res = pt.switch(
-            pt.lt(value, lower),
-            -np.inf,
+            pt.lt(value, upper),
             pt.switch(
-                pt.lt(value, upper),
+                pt.le(value, lower),
+                -np.inf,
                 pt.log(value - lower) - pt.log(upper - lower),
-                0,
             ),
+            0,
         )
 
         return check_parameters(
@@ -587,9 +587,10 @@ truncated_normal = TruncatedNormalRV()
 
 def _truncation_is_bounded(lower, upper):
     """Whether each truncation bound is finite, when this can be known statically."""
-    is_lower_bounded = not (isinstance(lower, TensorConstant) and np.all(np.isneginf(lower.value)))
-    is_upper_bounded = not (isinstance(upper, TensorConstant) and np.all(np.isinf(upper.value)))
-    return is_lower_bounded, is_upper_bounded
+    # A vector bound can give the opposite, infinite bound a leading DimShuffle.
+    lower = get_underlying_scalar_constant_value(lower, elemwise=False, raise_not_constant=False)
+    upper = get_underlying_scalar_constant_value(upper, elemwise=False, raise_not_constant=False)
+    return lower != -np.inf, upper != np.inf
 
 
 class TruncatedNormal(BoundedContinuous):
@@ -718,17 +719,18 @@ class TruncatedNormal(BoundedContinuous):
 
     def logp(value, mu, sigma, lower, upper):
         is_lower_bounded, is_upper_bounded = _truncation_is_bounded(lower, upper)
+        normal_rv = Normal.dist(mu, sigma)
 
         if is_lower_bounded and is_upper_bounded:
             norm = log_diff_normal_cdf(mu, sigma, upper, lower)
         elif is_lower_bounded:
-            norm = normal_lccdf(mu, sigma, lower)
+            norm = logccdf(normal_rv, lower)
         elif is_upper_bounded:
-            norm = normal_lcdf(mu, sigma, upper)
+            norm = logcdf(normal_rv, upper)
         else:
             norm = 0.0
 
-        logp = _logprob_helper(Normal.dist(mu, sigma), value) - norm
+        logp = _logprob_helper(normal_rv, value) - norm
 
         if is_lower_bounded:
             logp = pt.switch(value < lower, -np.inf, logp)
@@ -742,6 +744,9 @@ class TruncatedNormal(BoundedContinuous):
                 pt.le(lower, upper),
                 msg="lower_bound <= upper_bound",
             )
+        elif is_lower_bounded or is_upper_bounded:
+            # Both terms can become -inf for an invalid scale. Check the difference.
+            logp = check_parameters(logp, sigma > 0, msg="sigma > 0")
 
         return logp
 
@@ -1262,7 +1267,7 @@ class Beta(UnitContinuous):
 
     def logcdf(value, alpha, beta):
         logcdf = pt.switch(
-            pt.lt(value, 0),
+            pt.le(value, 0),
             -np.inf,
             pt.switch(
                 pt.lt(value, 1),
@@ -1386,7 +1391,7 @@ class Kumaraswamy(UnitContinuous):
 
     def logcdf(value, a, b):
         res = pt.switch(
-            pt.lt(value, 0),
+            pt.le(value, 0),
             -np.inf,
             pt.switch(
                 pt.lt(value, 1),
@@ -1921,8 +1926,7 @@ class StudentT(Continuous):
     @classmethod
     def dist(cls, nu, mu=0, *, sigma=None, lam=None, **kwargs):
         nu = pt.as_tensor_variable(nu)
-        lam, sigma = get_tau_sigma(tau=lam, sigma=sigma)
-        sigma = pt.as_tensor_variable(sigma)
+        _, sigma = get_tau_sigma(tau=lam, sigma=sigma)
 
         return super().dist([nu, mu, sigma], **kwargs)
 
@@ -1933,25 +1937,24 @@ class StudentT(Continuous):
         return mu
 
     def logp(value, nu, mu, sigma):
-        lam, _ = get_tau_sigma(sigma=sigma)
+        standardized = (value - mu) / sigma
 
         res = (
             gammaln((nu + 1.0) / 2.0)
-            + 0.5 * pt.log(lam / (nu * np.pi))
             - gammaln(nu / 2.0)
-            - (nu + 1.0) / 2.0 * pt.log1p(lam * (value - mu) ** 2 / nu)
+            - 0.5 * pt.log(nu * np.pi)
+            - pt.log(sigma)
+            - (nu + 1.0) / 2.0 * pt.log1p(pt.sqr(standardized) / nu)
         )
 
         return check_parameters(
             res,
-            lam > 0,
+            sigma > 0,
             nu > 0,
-            msg="lam > 0, nu > 0",
+            msg="sigma > 0, nu > 0",
         )
 
     def logcdf(value, nu, mu, sigma):
-        _, sigma = get_tau_sigma(sigma=sigma)
-
         is_inf = pt.isinf(value)
         # Keep the unused beta-CDF branch finite, including its parameter gradients.
         safe_value = pt.switch(is_inf, mu, value)
@@ -2194,7 +2197,7 @@ class Pareto(BoundedContinuous):
         arg = (m / value) ** alpha
 
         res = pt.switch(
-            pt.lt(value, m),
+            pt.le(value, m),
             -np.inf,
             pt.switch(
                 pt.le(arg, 1e-5),
@@ -2644,7 +2647,7 @@ class InverseGamma(PositiveContinuous):
 
     def logcdf(value, alpha, beta):
         res = pt.switch(
-            pt.lt(value, 0),
+            pt.le(value, 0),
             -np.inf,
             pt.log(pt.gammaincc(alpha, beta / value)),
         )
