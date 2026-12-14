@@ -65,6 +65,7 @@ jobs:
             tests/bundles/test_base.py
             tests/step_methods/test_params.py
             tests/step_methods/test_base.py
+            tests/tuning/test_schedule.py
             tests/backends/test_base.py
             tests/backends/test_ndarray.py
             tests/step_methods/hmc/test_hmc.py
