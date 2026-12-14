@@ -218,6 +218,21 @@ class TestDataPyMC:
         xarray.testing.assert_identical(result.posterior, original.posterior)
         xarray.testing.assert_identical(original, before)
 
+    def test_empty_predictions_preserve_constant_data(self):
+        original = xarray.DataTree.from_dict(
+            {
+                "posterior": xarray.Dataset({"beta": (("chain", "draw"), [[1.0, 3.0]])}),
+                "predictions": xarray.Dataset({"sales": (("chain", "draw"), [[2.0, 6.0]])}),
+                "predictions_constant_data": xarray.Dataset({"price": 2.0}),
+            }
+        )
+        with pm.Model():
+            result = predictions_to_inference_data({}, idata_orig=original)
+
+        xarray.testing.assert_identical(
+            result.predictions_constant_data, original.predictions_constant_data
+        )
+
     def test_predictions_to_idata(self, data, eight_schools_params):
         "Test that we can add predictions to a previously-existing xarray.DataTree."
         test_dict = {

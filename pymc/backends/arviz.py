@@ -764,7 +764,7 @@ def predictions_to_inference_data(
     else:
         # Keep the original fit groups when a posterior trace was also supplied.
         replaced_groups = {"predictions", "predictions_constant_data"} & new_idata.children.keys()
-        if "predictions" in replaced_groups:
+        if predictions and "predictions" in replaced_groups:
             # Predictor constants belong to the same run as the draws.
             replaced_groups.add("predictions_constant_data")
         replaced_groups &= idata_orig.children.keys()
