@@ -46,7 +46,7 @@ def __set_compiler_flags():
 
 __set_compiler_flags()
 
-from pymc import _version, exceptions, gp, math, ode, plots, sampling, stats
+from pymc import _version, api, exceptions, gp, math, ode, plots, sampling, stats
 from pymc._deprecations import resolve as _resolve_deprecated_root_attribute
 from pymc.backends import *
 from pymc.data import *

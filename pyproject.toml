@@ -4,7 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pymc"
-dynamic = ["version"]
+# entry-points: setup.py writes the pymc.api entry point from pymc/api.py's API_VERSION
+dynamic = ["version", "entry-points"]
 requires-python = ">=3.12,<3.15"
 authors = [{ name = "PyMC Developers", email = "pymc.devs@gmail.com" }]
 description = "Probabilistic Programming in Python: Bayesian Modeling and Probabilistic Machine Learning with PyTensor"
