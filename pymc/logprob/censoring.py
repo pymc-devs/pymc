@@ -216,14 +216,11 @@ def clip_logprob(op, values, base_rv, lower_bound, upper_bound, **kwargs):
     base_rv_inputs = base_rv.owner.inputs
 
     logprob = _logprob(base_rv_op, (value,), *base_rv_inputs, **kwargs)
-    logcdf = _logcdf(base_rv_op, value, *base_rv_inputs)
-
     if base_rv_op.name:
         logprob.name = f"{base_rv_op}_logprob"
-        logcdf.name = f"{base_rv_op}_logcdf"
 
     if upper_bound is not base_rv:
-        logccdf = _logccdf_helper(base_rv, value)
+        logccdf = _logccdf_helper(base_rv, upper_bound)
 
         # For right clipped discrete RVs, we need to add an extra term
         # corresponding to the pmf at the upper bound
@@ -236,6 +233,7 @@ def clip_logprob(op, values, base_rv, lower_bound, upper_bound, **kwargs):
             pt.switch(pt.gt(value, upper_bound), -np.inf, logprob),
         )
     if lower_bound is not base_rv:
+        logcdf = _logcdf_helper(base_rv, lower_bound)
         logprob = pt.switch(
             pt.eq(value, lower_bound),
             logcdf,
