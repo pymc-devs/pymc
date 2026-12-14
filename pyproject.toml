@@ -152,6 +152,7 @@ lines-between-types = 1
 [tool.coverage.report]
 exclude_lines = [
   "pragma: nocover",
+  "pragma: no cover",
   "raise NotImplementedError",
   "if TYPE_CHECKING:",
 ]
