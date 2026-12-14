@@ -193,6 +193,31 @@ class TestDataPyMC:
         assert_equal(result.posterior, original.posterior)
         xarray.testing.assert_identical(original, before)
 
+    def test_replace_predictions_without_constant_data(self):
+        posterior = xarray.Dataset({"beta": (("chain", "draw"), [[1.0, 3.0]])})
+        original = xarray.DataTree.from_dict({"posterior": posterior})
+        kwargs = {"var_names": ["sales"], "predictions": True, "extend_inferencedata": True}
+        with pm.Model():
+            price = pm.Data("price", 2.0)
+            beta = pm.Normal("beta")
+            pm.Deterministic("sales", price * beta)
+            pm.sample_posterior_predictive(original, **kwargs)
+        assert original.predictions_constant_data.price.item() == 2.0
+        before = original.copy(deep=True)
+
+        with pm.Model():
+            beta = pm.Normal("beta")
+            pm.Deterministic("sales", 10.0 * beta)
+            result = pm.sample_posterior_predictive(
+                original, idata_kwargs={"inplace": False}, **kwargs
+            )
+
+        assert result is not original
+        np.testing.assert_array_equal(result.predictions.sales, [[10.0, 30.0]])
+        assert "predictions_constant_data" not in result.children
+        xarray.testing.assert_identical(result.posterior, original.posterior)
+        xarray.testing.assert_identical(original, before)
+
     def test_predictions_to_idata(self, data, eight_schools_params):
         "Test that we can add predictions to a previously-existing xarray.DataTree."
         test_dict = {
