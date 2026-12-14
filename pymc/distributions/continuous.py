@@ -49,11 +49,11 @@ from pytensor.tensor.random.basic import (
 )
 from pytensor.tensor.random.op import RandomVariable
 from pytensor.tensor.random.utils import normalize_size_param
-from pytensor.tensor.variable import TensorConstant, TensorVariable
+from pytensor.tensor.variable import TensorVariable
 
 from pymc.distributions.custom import CustomDist
 from pymc.logprob.abstract import _logprob_helper
-from pymc.logprob.basic import TensorLike, icdf
+from pymc.logprob.basic import TensorLike, icdf, logccdf, logcdf
 from pymc.pytensorf import normalize_rng_param
 
 try:
@@ -587,9 +587,10 @@ truncated_normal = TruncatedNormalRV()
 
 def _truncation_is_bounded(lower, upper):
     """Whether each truncation bound is finite, when this can be known statically."""
-    is_lower_bounded = not (isinstance(lower, TensorConstant) and np.all(np.isneginf(lower.value)))
-    is_upper_bounded = not (isinstance(upper, TensorConstant) and np.all(np.isinf(upper.value)))
-    return is_lower_bounded, is_upper_bounded
+    # A vector bound can give the opposite, infinite bound a leading DimShuffle.
+    lower = get_underlying_scalar_constant_value(lower, elemwise=False, raise_not_constant=False)
+    upper = get_underlying_scalar_constant_value(upper, elemwise=False, raise_not_constant=False)
+    return lower != -np.inf, upper != np.inf
 
 
 class TruncatedNormal(BoundedContinuous):
@@ -718,17 +719,18 @@ class TruncatedNormal(BoundedContinuous):
 
     def logp(value, mu, sigma, lower, upper):
         is_lower_bounded, is_upper_bounded = _truncation_is_bounded(lower, upper)
+        normal_rv = Normal.dist(mu, sigma)
 
         if is_lower_bounded and is_upper_bounded:
             norm = log_diff_normal_cdf(mu, sigma, upper, lower)
         elif is_lower_bounded:
-            norm = normal_lccdf(mu, sigma, lower)
+            norm = logccdf(normal_rv, lower)
         elif is_upper_bounded:
-            norm = normal_lcdf(mu, sigma, upper)
+            norm = logcdf(normal_rv, upper)
         else:
             norm = 0.0
 
-        logp = _logprob_helper(Normal.dist(mu, sigma), value) - norm
+        logp = _logprob_helper(normal_rv, value) - norm
 
         if is_lower_bounded:
             logp = pt.switch(value < lower, -np.inf, logp)
@@ -742,6 +744,9 @@ class TruncatedNormal(BoundedContinuous):
                 pt.le(lower, upper),
                 msg="lower_bound <= upper_bound",
             )
+        elif is_lower_bounded or is_upper_bounded:
+            # Both terms can become -inf for an invalid scale. Check the difference.
+            logp = check_parameters(logp, sigma > 0, msg="sigma > 0")
 
         return logp
 
