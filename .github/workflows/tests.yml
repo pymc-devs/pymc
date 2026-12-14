@@ -62,6 +62,7 @@ jobs:
             tests/test_pytensorf.py
             tests/test_math.py
             tests/test_root_namespace.py
+            tests/bundles/test_base.py
             tests/backends/test_base.py
             tests/backends/test_ndarray.py
             tests/step_methods/hmc/test_hmc.py
