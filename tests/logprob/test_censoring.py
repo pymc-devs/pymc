@@ -50,9 +50,11 @@ from pymc.logprob.transform_value import TransformValuesRewrite
 from pymc.logprob.transforms import LogTransform
 from pymc.testing import assert_no_rvs
 
+pytestmark = pytest.mark.filterwarnings("error")
+
 
 def test_continuous_rv_clip():
-    x_rv = pt.random.normal(0.5, 1)
+    _, x_rv = pt.random.normal(0.5, 1, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     cens_x_rv = pt.clip(x_rv, -2, 2)
 
     cens_x_vv = cens_x_rv.clone()
@@ -72,7 +74,7 @@ def test_continuous_rv_clip():
 
 
 def test_discrete_rv_clip():
-    x_rv = pt.random.poisson(2)
+    _, x_rv = pt.random.poisson(2, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     cens_x_rv = pt.clip(x_rv, 1, 4)
 
     cens_x_vv = cens_x_rv.clone()
@@ -92,7 +94,7 @@ def test_discrete_rv_clip():
 
 
 def test_one_sided_clip():
-    x_rv = pt.random.normal(0, 1)
+    _, x_rv = pt.random.normal(0, 1, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     lb_cens_x_rv = pt.clip(x_rv, -1, x_rv)
     ub_cens_x_rv = pt.clip(x_rv, x_rv, 1)
 
@@ -117,7 +119,7 @@ def test_one_sided_clip():
 def test_one_sided_infinite_clip_discrete_base(side):
     # Infinite bounds upcast the clip of a discrete variable to float,
     # which must not prevent the logprob derivation
-    x_rv = pt.random.poisson(2)
+    _, x_rv = pt.random.poisson(2, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     cens_x_rv = pt.clip(x_rv, -np.inf, 4) if side == "upper" else pt.clip(x_rv, 1, np.inf)
     assert cens_x_rv.dtype == "float64"
 
@@ -141,7 +143,9 @@ def test_one_sided_infinite_clip_discrete_base(side):
 
 
 def test_useless_clip():
-    x_rv = pt.random.normal(0.5, 1, size=3)
+    _, x_rv = pt.random.normal(
+        0.5, 1, size=3, rng=pt.random.shared_rng(seed=None), return_next_rng=True
+    )
     cens_x_rv = pt.clip(x_rv, x_rv, x_rv)
 
     cens_x_vv = cens_x_rv.clone()
@@ -156,8 +160,10 @@ def test_useless_clip():
 
 
 def test_random_clip():
-    lb_rv = pt.random.normal(0, 1, size=2)
-    x_rv = pt.random.normal(0, 2)
+    _, lb_rv = pt.random.normal(
+        0, 1, size=2, rng=pt.random.shared_rng(seed=None), return_next_rng=True
+    )
+    _, x_rv = pt.random.normal(0, 2, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     cens_x_rv = pt.clip(x_rv, lb_rv, [1, 1])
 
     lb_vv = lb_rv.clone()
@@ -174,8 +180,8 @@ def test_random_clip():
 
 
 def test_broadcasted_clip_constant():
-    lb_rv = pt.random.uniform(0, 1)
-    x_rv = pt.random.normal(0, 2)
+    _, lb_rv = pt.random.uniform(0, 1, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
+    _, x_rv = pt.random.normal(0, 2, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     cens_x_rv = pt.clip(x_rv, lb_rv, [1, 1])
 
     lb_vv = lb_rv.clone()
@@ -188,8 +194,10 @@ def test_broadcasted_clip_constant():
 
 
 def test_broadcasted_clip_random():
-    lb_rv = pt.random.normal(0, 1)
-    x_rv = pt.random.normal(0, 2, size=2)
+    _, lb_rv = pt.random.normal(0, 1, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
+    _, x_rv = pt.random.normal(
+        0, 2, size=2, rng=pt.random.shared_rng(seed=None), return_next_rng=True
+    )
     cens_x_rv = pt.clip(x_rv, lb_rv, 1)
 
     lb_vv = lb_rv.clone()
@@ -203,7 +211,7 @@ def test_broadcasted_clip_random():
 
 def test_fail_base_and_clip_have_values():
     """Test failure when both base_rv and clipped_rv are given value vars"""
-    x_rv = pt.random.normal(0, 1)
+    _, x_rv = pt.random.normal(0, 1, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     cens_x_rv = pt.clip(x_rv, x_rv, 1)
     cens_x_rv.name = "cens_x"
 
@@ -215,7 +223,7 @@ def test_fail_base_and_clip_have_values():
 
 def test_fail_multiple_clip_single_base():
     """Test failure when multiple clipped_rvs share a single base_rv"""
-    base_rv = pt.random.normal(0, 1)
+    _, base_rv = pt.random.normal(0, 1, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     cens_rv1 = pt.clip(base_rv, -1, 1)
     cens_rv1.name = "cens1"
     cens_rv2 = pt.clip(base_rv, -1, 1)
@@ -228,9 +236,9 @@ def test_fail_multiple_clip_single_base():
 
 
 def test_deterministic_clipping():
-    x_rv = pt.random.normal(0, 1)
+    _, x_rv = pt.random.normal(0, 1, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     clip = pt.clip(x_rv, 0, 0)
-    y_rv = pt.random.normal(clip, 1)
+    _, y_rv = pt.random.normal(clip, 1, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
 
     x_vv = x_rv.clone()
     y_vv = y_rv.clone()
@@ -246,7 +254,7 @@ def test_deterministic_clipping():
 
 
 def test_clip_transform():
-    x_rv = pt.random.normal(0.5, 1)
+    _, x_rv = pt.random.normal(0.5, 1, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     cens_x_rv = pt.clip(x_rv, 0, x_rv)
 
     cens_x_vv = cens_x_rv.clone()
@@ -270,7 +278,14 @@ def test_rounding(rounding_op):
     scale = 2
     test_value = np.arange(-3, 4)
 
-    x = pt.random.normal(loc, scale, size=test_value.shape, name="x")
+    _, x = pt.random.normal(
+        loc,
+        scale,
+        size=test_value.shape,
+        name="x",
+        rng=pt.random.shared_rng(seed=None),
+        return_next_rng=True,
+    )
     xr = rounding_op(x)
     xr.name = "xr"
 
@@ -305,7 +320,13 @@ def test_rounding_discrete_base(rounding_op):
     mu = 3
     test_value = np.arange(0, 4)
 
-    x = pt.random.poisson(mu, size=test_value.shape, name="x")
+    _, x = pt.random.poisson(
+        mu,
+        size=test_value.shape,
+        name="x",
+        rng=pt.random.shared_rng(seed=None),
+        return_next_rng=True,
+    )
     xr = rounding_op(x)
     xr_vv = xr.clone()
 
@@ -326,7 +347,14 @@ def test_rounding_rounded_base(outer_op, inner_op):
     scale = 2
     test_value = np.arange(-3, 4, dtype="float64")
 
-    x = pt.random.normal(loc, scale, size=test_value.shape, name="x")
+    _, x = pt.random.normal(
+        loc,
+        scale,
+        size=test_value.shape,
+        name="x",
+        rng=pt.random.shared_rng(seed=None),
+        return_next_rng=True,
+    )
     inner = inner_op(x)
 
     outer_vv = outer_op(inner).clone()
@@ -347,7 +375,9 @@ def test_rounding_censored_base_not_measurable(rounding_op):
     # https://github.com/pymc-devs/pymc/issues/6360). Fail rather than treat the base as
     # continuous, which pools the mass at the upper bound into the neighbouring cell and
     # leaves the bound itself with a probability of zero.
-    x = pt.random.normal(1, 2, size=(7,), name="x")
+    _, x = pt.random.normal(
+        1, 2, size=(7,), name="x", rng=pt.random.shared_rng(seed=None), return_next_rng=True
+    )
     y = rounding_op(pt.clip(x, 0, 3))
 
     with pytest.raises(NotImplementedError):
@@ -356,7 +386,7 @@ def test_rounding_censored_base_not_measurable(rounding_op):
 
 @pytest.mark.parametrize("swap_args", (False, True))
 def test_maximum_minimum_censoring(swap_args):
-    x_rv = pt.random.normal(0.5, 1)
+    _, x_rv = pt.random.normal(0.5, 1, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     if swap_args:
         lb_cens_x_rv = pt.maximum(-1.0, x_rv)
         ub_cens_x_rv = pt.minimum(1.0, x_rv)
@@ -382,7 +412,7 @@ def test_maximum_minimum_censoring(swap_args):
 
 @pytest.mark.parametrize("max_of_min", (False, True))
 def test_two_sided_maximum_minimum_censoring(max_of_min):
-    x_rv = pt.random.normal(0.5, 1)
+    _, x_rv = pt.random.normal(0.5, 1, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     if max_of_min:
         cens_x_rv = pt.maximum(pt.minimum(x_rv, 1.5), 0.3)
     else:
@@ -403,7 +433,7 @@ def test_two_sided_maximum_minimum_censoring(max_of_min):
 
 
 def test_discrete_maximum_minimum_censoring():
-    x_rv = pt.random.poisson(2)
+    _, x_rv = pt.random.poisson(2, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     lb_cens_x_rv = pt.maximum(x_rv, 1)
     ub_cens_x_rv = pt.minimum(x_rv, 4)
 
@@ -436,8 +466,8 @@ def test_discrete_maximum_minimum_censoring():
 
 
 def test_maximum_of_two_rvs_not_claimed_as_censoring():
-    x_rv = pt.random.normal()
-    y_rv = pt.random.normal()
+    _, x_rv = pt.random.normal(rng=pt.random.shared_rng(seed=None), return_next_rng=True)
+    _, y_rv = pt.random.normal(rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     z_rv = pt.maximum(x_rv, y_rv)
 
     with pytest.raises(NotImplementedError):
@@ -445,7 +475,7 @@ def test_maximum_of_two_rvs_not_claimed_as_censoring():
 
 
 def test_clip_logcdf_icdf():
-    x_rv = pt.random.normal(0.5, 1)
+    _, x_rv = pt.random.normal(0.5, 1, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     cens_x_rv = pt.clip(x_rv, 0.3, 1.5)
     cens_x_vv = cens_x_rv.clone()
 
@@ -468,7 +498,7 @@ def test_clip_logcdf_icdf():
 
 
 def test_nested_clip_fusion():
-    x_rv = pt.random.normal(0.5, 1)
+    _, x_rv = pt.random.normal(0.5, 1, rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     # Bounds combine with maximum/minimum: equivalent to clip(x, 0, 1)
     cens_x_rv = pt.clip(pt.clip(x_rv, -1.0, 1.0), 0.0, 2.0)
     cens_x_vv = cens_x_rv.clone()
