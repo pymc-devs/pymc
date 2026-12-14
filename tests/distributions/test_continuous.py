@@ -496,6 +496,7 @@ class TestMatchesScipy:
                 floatX(np.nan),
             ),
         )
+        expected = pt.switch(pt.isinf(value), pt.switch(value > 0, -np.inf, 0.0), expected)
         assert equal_computations([logccdf], [expected])
 
         dlogccdf = pt.grad(logccdf, log_scale)
@@ -1079,6 +1080,19 @@ class TestMatchesScipy:
         fn = pytensor.function([value], pm.logcdf(rv, value))
         values = np.array([-2.0, -1.0, 0.0, 2.0, 3.0])
         np.testing.assert_allclose(fn(values), st.truncnorm.logcdf(values, -1, 2))
+
+    @pytest.mark.parametrize("side", ["lower", "upper"])
+    def test_truncated_normal_mixed_bounds(self, side):
+        # Only the first observation needs a normalization term.
+        sign = 1 if side == "upper" else -1
+        bounds = {side: sign * np.array([1.0, np.inf])}
+        sigma = pt.scalar("sigma")
+        rv = pm.TruncatedNormal.dist(sigma=sigma, **bounds)
+        logp = rewrite_pregrad(pm.logp(rv, sign * np.array([0.5, 2.0])).sum())
+        fn = pm.compile([sigma], [logp, pt.grad(logp, sigma)])
+        _, grad = fn(1.0)
+        npt.assert_allclose(grad, 2.25 + st.norm.pdf(1) / st.norm.cdf(1), rtol=1e-6)
+        assert fn(-1.0)[0] == -np.inf
 
     def test_truncated_normal(self):
         def scipy_logp(value, mu, sigma, lower, upper):
