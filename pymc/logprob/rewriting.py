@@ -57,7 +57,6 @@ from pytensor.tensor.basic import Alloc
 from pytensor.tensor.elemwise import DimShuffle, Elemwise
 from pytensor.tensor.random.rewriting import local_subtensor_rv_lift
 from pytensor.tensor.rewriting.basic import register_canonicalize
-from pytensor.tensor.rewriting.math import local_exp_over_1_plus_exp
 from pytensor.tensor.rewriting.shape import ShapeOptimizer
 from pytensor.tensor.subtensor import (
     AdvancedIncSubtensor,
@@ -70,6 +69,11 @@ from pytensor.tensor.variable import TensorVariable
 from pymc.logprob.abstract import PromisedValuedRV, ValuedRV, valued_rv
 from pymc.logprob.utils import DiracDelta
 from pymc.pytensorf import toposort_replace
+
+try:
+    from pytensor.tensor.rewriting.math.sigmoid import local_sigmoid
+except ImportError:  # PyTensor 3.4.0 and 3.4.1
+    from pytensor.tensor.rewriting.math import local_exp_over_1_plus_exp as local_sigmoid
 
 inc_subtensor_ops = (IncSubtensor, AdvancedIncSubtensor)
 subtensor_ops = (AdvancedSubtensor, Subtensor)
@@ -161,7 +165,7 @@ logprob_rewrites_db.register(
 # Introduce sigmoid. We do it before canonicalization so that useless mul are removed next
 logprob_rewrites_db.register(
     "local_exp_over_1_plus_exp",
-    out2in(local_exp_over_1_plus_exp),
+    out2in(local_sigmoid),
     "basic",
     position=0.9,
 )

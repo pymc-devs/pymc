@@ -67,6 +67,51 @@ class TestCensored:
         assert (4.5 < posterior.posterior["sigma"].mean() < 5.5) == expected
         assert (12 < posterior_pred.posterior_predictive.mean() < 13) == expected
 
+    def test_censored_broadcast_tail_grad(self):
+        with pm.Model() as model:
+            rate = pm.HalfNormal("rate")
+            lower = pm.Data("lower", 0.0)
+            upper = pm.Data("upper", 1000.0)
+            pm.Censored(
+                "y",
+                pm.Exponential.dist(lam=rate),
+                lower=lower,
+                upper=upper,
+                observed=[0.5, 1.0, 2.0],
+            )
+            dlogp = model.compile_dlogp()
+
+        # At rate 1 the transformed prior has zero gradient. Neither singular
+        # tail contributes when all three observations are in the interior.
+        point = {"rate_log__": 0.0}
+        np.testing.assert_allclose(dlogp(point), [-0.5])
+
+        # Move both bounds onto observations and include their tail derivatives.
+        pm.set_data({"lower": 0.5, "upper": 2.0}, model=model)
+        np.testing.assert_allclose(dlogp(point), [0.5 / np.expm1(0.5) - 2], rtol=1e-6)
+
+    def test_censored_mixed_bounds_grad(self):
+        with pm.Model() as model:
+            mu = pm.Normal("mu")
+            sigma = pm.HalfNormal("sigma")
+            values = pm.Data("values", [[1.0, 0.5], [0.0, 0.0]])
+            pm.Censored(
+                "y",
+                pm.Normal.dist(mu, sigma),
+                lower=None,
+                upper=[1.0, np.inf],
+                observed=values,
+            )
+            dlogp = model.compile_dlogp()
+
+        # Only the first column can contribute a censoring term.
+        point = {"mu": 0.0, "sigma_log__": 0.0}
+        tail = sp.stats.norm.pdf(1) / sp.stats.norm.sf(1)
+        np.testing.assert_allclose(dlogp(point), [0.5 + tail, tail - 2.75], rtol=1e-6)
+
+        pm.set_data({"values": [[0.5, 0.5], [0.0, 0.0]]}, model=model)
+        np.testing.assert_allclose(dlogp(point), [1.0, -3.5])
+
     def test_censored_invalid_dist(self):
         with pm.Model():
             invalid_dist = pm.Normal
