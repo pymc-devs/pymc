@@ -405,6 +405,127 @@ def test_setup_chain_receives_draw_counts(step_cls, chains, cores):
     assert (idata.sample_stats["setup_draws"] == 7).all()
 
 
+@pytest.mark.parametrize("cores", [1, 2], ids=["sequential", "multiprocess"])
+def test_step_tune_false_respected(cores):
+    """Step methods initialized with tune=False must not tune when pm.sample(tune > 0)."""
+    with pm.Model():
+        x = pm.Normal("x")
+        step_no_tune = pm.Metropolis([x], scaling=100.0, tune=False, tune_interval=2)
+        idata_no_tune = pm.sample(
+            draws=4,
+            tune=10,
+            chains=2,
+            cores=cores,
+            step=step_no_tune,
+            discard_tuned_samples=False,
+            progressbar=False,
+            compute_convergence_checks=False,
+            random_seed=42,
+        )
+
+        step_tune = pm.Metropolis([x], scaling=100.0, tune=True, tune_interval=2)
+        idata_tune = pm.sample(
+            draws=4,
+            tune=10,
+            chains=2,
+            cores=cores,
+            step=step_tune,
+            discard_tuned_samples=False,
+            progressbar=False,
+            compute_convergence_checks=False,
+            random_seed=42,
+        )
+
+    assert np.all(idata_no_tune.warmup_sample_stats["scaling"].values == 100.0)
+    assert np.all(idata_no_tune.sample_stats["scaling"].values == 100.0)
+    for chain in range(2):
+        assert np.all(idata_tune.sample_stats["scaling"].sel(chain=chain).values != 100.0)
+
+
+def test_slice_tune_false_respected_sequential():
+    """Slice(tune=False) must keep its initial width and zero tune count in sequential sampling."""
+    with pm.Model():
+        x = pm.Normal("x")
+        step_no_tune = pm.Slice([x], w=2.5, tune=False)
+        pm.sample(
+            draws=4,
+            tune=10,
+            chains=2,
+            cores=1,
+            step=step_no_tune,
+            progressbar=False,
+            compute_convergence_checks=False,
+            random_seed=42,
+        )
+        assert step_no_tune.tune is False
+        assert step_no_tune.n_tunes == 0.0
+        np.testing.assert_array_equal(step_no_tune.w, np.array([2.5]))
+
+        step_tune = pm.Slice([x], w=2.5, tune=True)
+        pm.sample(
+            draws=4,
+            tune=10,
+            chains=2,
+            cores=1,
+            step=step_tune,
+            progressbar=False,
+            compute_convergence_checks=False,
+            random_seed=42,
+        )
+        assert step_tune.n_tunes == 10.0
+
+
+@pytest.mark.parametrize("cores", [1, 2], ids=["sequential", "multiprocess"])
+def test_compound_step_selective_tune(cores):
+    """CompoundStep must respect per-substep tune flags across all chains."""
+    with pm.Model():
+        x = pm.Normal("x")
+        y = pm.Normal("y")
+        step = [
+            pm.Metropolis([x], scaling=100.0, tune=False, tune_interval=2),
+            pm.Metropolis([y], scaling=100.0, tune=True, tune_interval=2),
+        ]
+        idata = pm.sample(
+            draws=4,
+            tune=10,
+            chains=2,
+            cores=cores,
+            step=step,
+            discard_tuned_samples=False,
+            progressbar=False,
+            compute_convergence_checks=False,
+            random_seed=42,
+        )
+
+    # First substep (index 0) had tune=False; second substep (index 1) had tune=True.
+    scaling_warmup = idata.warmup_sample_stats["scaling"].values
+    scaling_post = idata.sample_stats["scaling"].values
+    assert np.all(scaling_warmup[..., 0] == 100.0)
+    assert np.all(scaling_post[..., 0] == 100.0)
+    for chain in range(2):
+        assert np.all(scaling_post[chain, :, 1] != 100.0)
+
+
+@pytest.mark.parametrize("cores", [1, 2], ids=["sequential", "multiprocess"])
+def test_sample_tune_zero_disables_step_tuning(cores):
+    """Passing tune=0 to pm.sample must disable tuning even when step.tune=True."""
+    with pm.Model():
+        x = pm.Normal("x")
+        step = pm.Metropolis([x], scaling=100.0, tune=True, tune_interval=2)
+        idata = pm.sample(
+            draws=6,
+            tune=0,
+            chains=2,
+            cores=cores,
+            step=step,
+            progressbar=False,
+            compute_convergence_checks=False,
+            random_seed=42,
+        )
+
+    assert np.all(idata.sample_stats["scaling"].values == 100.0)
+
+
 class TestSampleReturn:
     """Tests related to kwargs that parametrize how `pm.sample` results are returned."""
 
