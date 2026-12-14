@@ -82,7 +82,9 @@ cat tmp.json | jq -c '.[]' | while IFS= read -r job; do
 
     # Seeing a bit more stabilty with the API rather than the CLI
     # https://docs.github.com/en/rest/actions/workflow-jobs?apiVersion=2022-11-28#download-job-logs-for-a-workflow-run
-    times=$(gh api /repos/$owner/$repo/actions/jobs/$id/logs | python extract-slow-tests.py)
+    # --allow-escape-sequences: pytest logs contain ANSI escapes and gh otherwise
+    # refuses to print them, which made every job come back empty (Dec 2026)
+    times=$(gh api --allow-escape-sequences /repos/$owner/$repo/actions/jobs/$id/logs | python extract-slow-tests.py)
     # times=$(gh run view --job $id --log | python extract-slow-tests.py)
 
     if [ -z "$times" ]; then
@@ -109,8 +111,10 @@ cat tmp.json | jq -c '.[]' | while IFS= read -r job; do
 done
 
 if [ -z "$all_times" ]; then
-    echo "No slow tests found, exiting"
-    exit 1
+    # Non-fatal: durations data can be transiently unavailable (job renames,
+    # a fresh matrix, API hiccups). Failing here just turns the cron red.
+    echo "No slow tests found, skipping this run"
+    exit 0
 fi
 
 run_date=$(date +"%Y-%m-%d")
