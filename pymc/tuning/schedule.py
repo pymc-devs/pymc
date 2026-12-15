@@ -31,6 +31,8 @@ from pymc.tuning.adaptation import Adapter, OnBlock
 if TYPE_CHECKING:
     from xarray import DataTree
 
+    from pymc.step_methods.base import Step
+
 __all__ = [
     "AdapterSlot",
     "AllOf",
@@ -43,6 +45,8 @@ __all__ = [
     "RunView",
     "Schedule",
     "StopCondition",
+    "default_schedule",
+    "resolve_blocks",
 ]
 
 
@@ -218,3 +222,32 @@ class ResolvedPhase:
 
 
 ResolvedSchedule: TypeAlias = Sequence[ResolvedPhase]
+
+
+def default_schedule(step: Step, tune: int | None, draws: int) -> tuple[Phase, ...]:
+    """A tuning phase with the step's default adapters, then a sampling phase.
+
+    ``tune=None`` takes the step's ``default_tune``.
+    """
+    tune = step.default_tune if tune is None else tune
+    return (
+        Phase("tune", tuple(step.default_adapters()), Iterations(tune)),
+        Phase("sample", (), Iterations(draws), warmup=False),
+    )
+
+
+def resolve_blocks(schedule: Schedule, step: Step) -> tuple[ResolvedPhase, ...]:
+    """Resolve each adapter to a slot holding its block's position.
+
+    Without a compound step there are no blocks, so every slot's block is ``None``.
+    ``check_schedule`` has already rejected adapters put on blocks.
+    """
+    resolved = []
+    for phase in schedule:
+        slots = []
+        for entry in phase.adapters:
+            if isinstance(entry, OnBlock):
+                raise ValueError(f"{type(step).__qualname__} has no blocks to put adapters on")
+            slots.append(AdapterSlot(None, entry))
+        resolved.append(ResolvedPhase(phase, tuple(slots)))
+    return tuple(resolved)

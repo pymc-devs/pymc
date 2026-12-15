@@ -68,6 +68,8 @@ jobs:
             tests/step_methods/test_params.py
             tests/step_methods/test_base.py
             tests/tuning/test_schedule.py
+            tests/tuning/test_validation.py
+            tests/tuning/test_adapters.py
             tests/test_registry.py
             tests/sampling/test_codec.py
             tests/sampling/test_prepare.py

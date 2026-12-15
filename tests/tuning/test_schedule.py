@@ -57,6 +57,13 @@ class KeepScale(Adapter[float, float, float]):
         return a
 
 
+class ScaleBlock:
+    """What OnBlock checks a binding against: a step's Params and Signals."""
+
+    Params = ScaleParams
+    Signals = AcceptSignals
+
+
 def test_iterations():
     until = Iterations(3)
     assert until.scope == "chain"
@@ -134,7 +141,7 @@ def test_adapter_binding_and_slot_key():
     assert not adapter.needs_approximation
     assert adapter.read(AcceptSignals(accept=0.3)) == 0.3
 
-    block = object()
+    block = ScaleBlock()
     assert adapter.on(block) == OnBlock(block, adapter)
     assert AdapterSlot(block=None, adapter=adapter).key == (None, "scale")
     assert AdapterSlot(block=1, adapter=adapter).key == (1, "scale")

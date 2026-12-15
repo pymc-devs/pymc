@@ -110,3 +110,9 @@ class OnBlock:
 
     block: Step  # one block of a compound step
     adapter: Adapter
+
+    def __post_init__(self) -> None:
+        from pymc.tuning.validation import check_binding
+
+        # Checked here rather than with the schedule, so the error points at the line that binds
+        check_binding(self.adapter, type(self.block))

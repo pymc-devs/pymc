@@ -108,6 +108,8 @@ from pymc.tuning.schedule import (
     RunView,
     Schedule,
     StopCondition,
+    default_schedule,
+    resolve_blocks,
 )
 
 # The only place the number is written: the build copies it into the package's metadata, as
@@ -191,7 +193,9 @@ __all__ = [
     "VarLayout",
     "VarSpace",
     "check_space",
+    "default_schedule",
     "param_field",
+    "resolve_blocks",
     "signal_field",
     "upstream_seed",
 ]
