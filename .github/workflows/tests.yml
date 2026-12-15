@@ -68,6 +68,7 @@ jobs:
             tests/step_methods/test_base.py
             tests/tuning/test_schedule.py
             tests/test_registry.py
+            tests/sampling/test_codec.py
             tests/sampling/test_base.py
             tests/backends/test_base.py
             tests/backends/test_ndarray.py
