@@ -26,12 +26,14 @@ from pymc.bundles.base import (
     VarSpace,
 )
 from pymc.initial_point.base import InitResult
-from pymc.monitors.base import Monitor
 from pymc.sampling.codec import decode_value, encode_value
 from pymc.sampling.spec import RunSpec
 from pymc.stats.convergence import SamplerWarning, WarningType
 from pymc.step_methods.base import Requirements, Stat, Step, StepState
 from pymc.step_methods.params import Param, ParamField, Signal, SignalField
+from pymc.testing.conformance import (
+    RecordingMonitor,  # noqa: F401  (the toy tests import it from here)
+)
 from pymc.tuning.adapters import AcceptanceScale
 
 
@@ -195,33 +197,6 @@ def make_spec(schedule, chains=2, ndim=2):
         stats=ToyStep.stats,
         seeds=tuple(range(chains)),
     )
-
-
-class RecordingMonitor(Monitor):
-    """Keeps every event it receives, in order."""
-
-    progress_interval = 0.0
-
-    def __init__(self):
-        self.events = []
-
-    def on_start(self, info):
-        self.events.append(("start", info))
-
-    def on_progress(self, event):
-        self.events.append(("progress", event))
-
-    def on_phase_end(self, event):
-        self.events.append(("phase_end", event))
-
-    def on_warning(self, warning):
-        self.events.append(("warning", warning))
-
-    def on_finish(self, report):
-        self.events.append(("finish", report))
-
-    def kinds(self):
-        return [kind for kind, _ in self.events]
 
 
 class LogpToyStep(ToyStep):
