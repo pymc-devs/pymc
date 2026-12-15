@@ -391,6 +391,7 @@ jobs:
         python-version: ["3.14"]
         test-subset:
           - tests/sampling/test_mcmc.py tests/ode/test_ode.py tests/ode/test_utils.py tests/distributions/test_transform.py tests/variational/test_inference.py
+          - tests/step_methods/v7/test_metropolis.py tests/step_methods/v7/test_legacy_interface.py tests/testing/test_conformance.py
       fail-fast: false
     runs-on: ${{ matrix.os }}
     env:

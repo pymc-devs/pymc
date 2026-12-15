@@ -29,24 +29,37 @@ from pymc.sampling.checkpoint import Encoded, RunRecord
 from pymc.storage import Storage, StorageCapabilities
 from pymc.tuning.schedule import PhaseProgress
 
-# The modules that define the contracts pymc.api re-exports
-HOME_MODULES = (
-    "pymc.bundles.base",
-    "pymc.comm.base",
-    "pymc.exceptions",
-    "pymc.initial_point.base",
-    "pymc.monitors.base",
-    "pymc.sampling.base",
-    "pymc.sampling.checkpoint",
-    "pymc.sampling.handle",
-    "pymc.sampling.spec",
-    "pymc.step_methods.base",
-    "pymc.step_methods.covariance",
-    "pymc.step_methods.params",
-    "pymc.storage.base",
-    "pymc.tuning.adaptation",
-    "pymc.tuning.schedule",
-)
+# The modules that define what pymc.api re-exports: all their __all__, or the names given
+HOME_MODULES: dict[str, tuple[str, ...] | None] = {
+    "pymc.bundles.base": None,
+    "pymc.bundles.model": ("GradBundle", "LogpBundle", "ModelBundle", "PriorLikelihoodBundle"),
+    "pymc.comm.base": None,
+    "pymc.comm.identity": None,
+    "pymc.exceptions": ("UnsupportedControl",),
+    "pymc.initial_point.base": None,
+    "pymc.monitors.base": None,
+    "pymc.registry": ("recordable", "registry_key"),
+    "pymc.sampling.base": None,
+    "pymc.sampling.checkpoint": None,
+    "pymc.sampling.handle": None,
+    "pymc.sampling.prepare": None,
+    "pymc.sampling.recorder": None,
+    "pymc.sampling.spec": None,
+    "pymc.sampling.step.loop": ("ControlPoint", "Recorder", "run_chain"),
+    "pymc.sampling.step.sampler": (
+        "CoverageError",
+        "StepCheckpointCodec",
+        "StepRunSpec",
+        "StepSampler",
+    ),
+    "pymc.step_methods.base": None,
+    "pymc.step_methods.covariance": None,
+    "pymc.step_methods.params": None,
+    "pymc.storage.base": None,
+    "pymc.tuning.adaptation": None,
+    "pymc.tuning.schedule": None,
+    "pymc.tuning.validation": ("ScheduleError", "check_binding", "check_schedule"),
+}
 
 
 def test_api_version():
@@ -57,9 +70,12 @@ def test_api_version():
 def test_api_reexports_every_contract_of_its_home_modules():
     exported = set(api.__all__) - {"API_VERSION"}
     defined = {}
-    for module_name in HOME_MODULES:
+    for module_name, names in HOME_MODULES.items():
         module = importlib.import_module(module_name)
-        names = module.__all__ if module_name != "pymc.exceptions" else ["UnsupportedControl"]
+        if names is None:
+            names = module.__all__
+        else:
+            assert set(names) <= set(getattr(module, "__all__", names)), module_name
         for name in names:
             defined[name] = getattr(module, name)
     assert exported == set(defined)

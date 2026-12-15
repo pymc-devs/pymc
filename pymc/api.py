@@ -34,7 +34,9 @@ from pymc.bundles.base import (
     VarLayout,
     VarSpace,
 )
+from pymc.bundles.model import GradBundle, LogpBundle, ModelBundle, PriorLikelihoodBundle
 from pymc.comm.base import Comm
+from pymc.comm.identity import IDENTITY, IdentityComm
 from pymc.exceptions import UnsupportedControl
 from pymc.initial_point.base import (
     Approximation,
@@ -52,6 +54,7 @@ from pymc.monitors.base import (
     RunReport,
     SamplingWarning,
 )
+from pymc.registry import recordable, registry_key
 from pymc.sampling.base import Sampler, SampleRequest
 from pymc.sampling.checkpoint import (
     ChainCheckpoint,
@@ -64,7 +67,16 @@ from pymc.sampling.checkpoint import (
     RunRecord,
 )
 from pymc.sampling.handle import RunHandle, RunStatus
+from pymc.sampling.prepare import Prepared, prepare
+from pymc.sampling.recorder import ChainRecorder, RecorderError
 from pymc.sampling.spec import RunSpec, SamplerCapabilities, SpecT
+from pymc.sampling.step.loop import ControlPoint, Recorder, run_chain
+from pymc.sampling.step.sampler import (
+    CoverageError,
+    StepCheckpointCodec,
+    StepRunSpec,
+    StepSampler,
+)
 from pymc.step_methods.base import (
     ParamsT,
     Requirements,
@@ -111,6 +123,7 @@ from pymc.tuning.schedule import (
     default_schedule,
     resolve_blocks,
 )
+from pymc.tuning.validation import ScheduleError, check_binding, check_schedule
 
 # The only place the number is written: the build copies it into the package's metadata, as
 # the name of the `pymc.api` entry point (see setup.py), so it can be read without importing pymc.
@@ -118,6 +131,7 @@ API_VERSION: Final = 0
 
 __all__ = [
     "API_VERSION",
+    "IDENTITY",
     "AdaptStateT",
     "Adapter",
     "AdapterSlot",
@@ -127,6 +141,7 @@ __all__ = [
     "BundleCache",
     "BundleT",
     "ChainCheckpoint",
+    "ChainRecorder",
     "ChainWriter",
     "Checkpoint",
     "CheckpointCodec",
@@ -134,10 +149,14 @@ __all__ = [
     "CkptT",
     "Comm",
     "CompiledBundle",
+    "ControlPoint",
     "ConvergenceReport",
     "Covariance",
+    "CoverageError",
     "DrawBatch",
     "Encoded",
+    "GradBundle",
+    "IdentityComm",
     "InitPipeline",
     "InitResult",
     "InitStrategy",
@@ -145,6 +164,8 @@ __all__ = [
     "InputsT",
     "Iterations",
     "JSONValue",
+    "LogpBundle",
+    "ModelBundle",
     "ModelSpace",
     "Monitor",
     "OnBlock",
@@ -156,8 +177,12 @@ __all__ = [
     "ParamsT",
     "Phase",
     "PhaseProgress",
+    "Prepared",
+    "PriorLikelihoodBundle",
     "ProgressEvent",
     "RawDraws",
+    "Recorder",
+    "RecorderError",
     "Requirements",
     "ResolvedPhase",
     "ResolvedSchedule",
@@ -173,6 +198,7 @@ __all__ = [
     "SamplerCapabilities",
     "SamplingWarning",
     "Schedule",
+    "ScheduleError",
     "Signal",
     "SignalField",
     "SignalRef",
@@ -183,6 +209,9 @@ __all__ = [
     "StateT",
     "Stats",
     "Step",
+    "StepCheckpointCodec",
+    "StepRunSpec",
+    "StepSampler",
     "StepState",
     "StopCondition",
     "Storage",
@@ -192,10 +221,16 @@ __all__ = [
     "ValueT",
     "VarLayout",
     "VarSpace",
+    "check_binding",
+    "check_schedule",
     "check_space",
     "default_schedule",
     "param_field",
+    "prepare",
+    "recordable",
+    "registry_key",
     "resolve_blocks",
+    "run_chain",
     "signal_field",
     "upstream_seed",
 ]
