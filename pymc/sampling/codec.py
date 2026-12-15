@@ -53,6 +53,7 @@ from pymc.sampling.checkpoint import Encoded, JSONValue
 
 if TYPE_CHECKING:
     from pymc.model.core import Model
+    from pymc.sampling.spec import RunSpec
 
 __all__ = [
     "PICKLE_FORMAT",
@@ -61,6 +62,7 @@ __all__ = [
     "check_recordable",
     "constructor_arguments",
     "decode_value",
+    "encode_run_spec",
     "encode_value",
     "register_pickled",
 ]
@@ -220,6 +222,24 @@ def _encode(value: Any, path: str, arrays: dict[str, np.ndarray]) -> JSONValue:
         }
     raise NotRecordableError(
         f"{path}: a {type(value).__module__}.{type(value).__qualname__} can't be recorded"
+    )
+
+
+def encode_run_spec(spec: RunSpec, **fields: Any) -> Encoded:
+    """Record a spec's base fields, with the bundle's fingerprint in place of the bundle.
+
+    ``fields`` are a sampler's own, which it needs to rebuild the spec on a resume.
+    """
+    return encode_value(
+        {
+            "description": spec.description,
+            "fingerprint": spec.bundle.fingerprint,
+            "init_result": spec.init_result,
+            "schedule": tuple(spec.schedule),
+            "stats": dict(spec.stats),
+            "seeds": spec.seeds,
+            **fields,
+        }
     )
 
 

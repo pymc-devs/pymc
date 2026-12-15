@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Generic, Self
 
 from pymc.exceptions import UnsupportedControl
 from pymc.monitors.base import Monitor
-from pymc.sampling.checkpoint import Checkpoint, CheckpointCodec, CkptT
+from pymc.sampling.checkpoint import Checkpoint, CheckpointCodec, CkptT, Encoded
 from pymc.sampling.handle import RunHandle
 from pymc.sampling.spec import SamplerCapabilities, SpecT
 from pymc.storage.base import Storage
@@ -122,6 +122,15 @@ class Sampler(ABC, Generic[SpecT, CkptT]):
     @abstractmethod
     def setup(self, model: Model, request: SampleRequest) -> SpecT:
         """Validate, compile, initialize and build the starting states."""
+
+    def record(self, spec: SpecT) -> Encoded:
+        """What ``storage.begin`` stores for a resume: by default, the spec's base fields.
+
+        A sampler that resumes adds the fields it needs to rebuild its spec.
+        """
+        from pymc.sampling.codec import encode_run_spec
+
+        return encode_run_spec(spec)
 
     def resume(self, model: Model, checkpoint: Checkpoint[CkptT]) -> SpecT:
         """Rebuild the spec of a stored run, from its run record and checkpoints."""

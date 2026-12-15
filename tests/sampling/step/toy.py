@@ -222,3 +222,9 @@ class RecordingMonitor(Monitor):
 
     def kinds(self):
         return [kind for kind, _ in self.events]
+
+
+class LogpToyStep(ToyStep):
+    """The toy step on a model's log density."""
+
+    from pymc.bundles.model import LogpBundle as Bundle

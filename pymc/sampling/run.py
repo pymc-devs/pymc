@@ -16,11 +16,33 @@
 
 from __future__ import annotations
 
-from typing import Any
+import dataclasses
 
-from pymc.sampling.base import SampleRequest
+from typing import TYPE_CHECKING, Any
 
-__all__ = ["make_request"]
+from pymc.sampling.base import Sampler, SampleRequest
+
+if TYPE_CHECKING:
+    from pymc.model.core import Model
+    from pymc.sampling.checkpoint import RunRecord
+    from pymc.sampling.handle import RunHandle
+    from pymc.sampling.spec import RunSpec
+
+__all__ = [
+    "UnacceptedArgumentError",
+    "make_request",
+    "reject_unaccepted",
+    "run_record",
+    "run_request",
+]
+
+# Arguments every sampler takes, because they are resolved before it is called
+_ALWAYS_ACCEPTED = frozenset({"sampler", "storage", "monitor", "progressbar"})
+
+
+class UnacceptedArgumentError(TypeError):
+    """An argument the chosen sampler doesn't use."""
+
 
 _DEFAULTS: dict[str, Any] = {
     "draws": 1000,
@@ -55,3 +77,71 @@ def make_request(**arguments: Any) -> SampleRequest:
         values["backend"], values["compile_kwargs"]
     )
     return SampleRequest(**values, given=frozenset(arguments))
+
+
+def reject_unaccepted(request: SampleRequest, sampler: Sampler) -> None:
+    """Raise for every argument the user passed that the sampler doesn't use."""
+    unaccepted = sorted(request.given - _ALWAYS_ACCEPTED - sampler.accepts)
+    if unaccepted:
+        raise UnacceptedArgumentError(
+            f"The {sampler.name!r} sampler doesn't take {', '.join(unaccepted)}"
+        )
+
+
+def run_record(sampler: Sampler, spec: RunSpec) -> RunRecord:
+    """What ``storage.begin`` stores once, for a resume."""
+    from pymc.sampling.checkpoint import RunRecord
+
+    codec = sampler.checkpoint_codec
+    return RunRecord(
+        sampler_name=sampler.name,
+        fingerprint=spec.bundle.fingerprint,
+        spec=sampler.record(spec),
+        checkpoint_format=codec.format if codec is not None else None,
+    )
+
+
+def _check_capabilities(sampler: Sampler) -> None:
+    """A sampler without a checkpoint codec saves no checkpoints, so it can't offer them."""
+    needs_codec = {"checkpoint", "stop"} & sampler.capabilities.controls
+    if sampler.checkpoint_codec is None and needs_codec:
+        raise TypeError(
+            f"The {sampler.name!r} sampler has no checkpoint_codec, so it can't offer "
+            f"{sorted(needs_codec)}"
+        )
+
+
+def run_request(model: Model, request: SampleRequest) -> RunHandle:
+    """Set up and start a run; an inline run advances only while its result is waited for.
+
+    The sampler is ``request.sampler``, or ``StepSampler()``; the storage is
+    ``request.storage``, or ``MemoryStorage()``; the monitors are ``request.monitor``.
+    """
+    from pymc.monitors.base import Monitor
+    from pymc.monitors.group import MonitorGroup
+    from pymc.sampling.step.sampler import StepSampler
+    from pymc.storage.memory import MemoryStorage
+
+    if request.sampler is None:
+        sampler: Sampler = StepSampler()
+    elif isinstance(request.sampler, Sampler):
+        sampler = request.sampler
+    else:
+        raise NotImplementedError("Samplers chosen by name come with the plugin registry (M5)")
+    reject_unaccepted(request, sampler)
+    if request.chains is None:
+        request = dataclasses.replace(request, chains=sampler.default_chains(request.cores))
+    assert request.chains is not None
+    sampler = sampler.for_run(request.cores, request.chains)
+    _check_capabilities(sampler)
+    spec = sampler.setup(model, request)
+
+    storage = request.storage if request.storage is not None else MemoryStorage()
+    storage.begin(spec, run_record(sampler, spec))
+    if request.monitor is None:
+        monitor: Monitor = MonitorGroup(())
+    elif isinstance(request.monitor, Monitor):
+        monitor = request.monitor
+    else:
+        monitor = MonitorGroup(request.monitor)
+    return sampler.start(spec, storage, monitor)

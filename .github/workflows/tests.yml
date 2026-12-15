@@ -74,6 +74,7 @@ jobs:
             tests/sampling/test_codec.py
             tests/sampling/test_prepare.py
             tests/sampling/step/test_loop.py
+            tests/sampling/step/test_sampler.py
             tests/sampling/test_recorder.py
             tests/storage/test_memory.py
             tests/monitors/test_group.py
