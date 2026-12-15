@@ -142,7 +142,7 @@ The milestones are ordered by dependency, and each one leaves `main` releasable.
 
 | Milestone | Scope | Depends on | Exit criteria |
 |---|---|---|---|
-| **M0** Contracts | A `pymc.sampling.api` module with the dataclasses and ABCs in this document, and `API_VERSION = 0`. No behaviour change. | — | The types import, and this document matches them. |
+| **M0** Contracts | The extension contracts: the dataclasses and ABCs that steps, samplers, storages and monitors implement. Each is defined in the module it belongs to and re-exported from `pymc.api`, with `API_VERSION = 0`, which is also published as package metadata. PyMC's own implementations, such as `StepSampler`, `ControlPoint`, `ChainRecorder` and the concrete bundles, and the population tier come with the milestones that build them. So do the contract methods whose default needs those: `Step.default_sampler`, `Sampler.record`, `StoredRun.decode` and `OnBlock`'s binding check, and `CompiledBundle.clone` with the first code that calls a bundle from several threads. No behaviour change. | — | The types import, and this document matches them. |
 | **M1** Canonical loop | `InlineSampler`; the phase and schedule machinery; a `LegacyStep` adapter so every existing `BlockedStep` runs in the new loop; conformance kit v0 (contract, purity, resumability, invariance). | M0 | All existing step methods sample through `InlineSampler` via `LegacyStep`. A ported random-walk Metropolis passes the kit. |
 | **M2** HMC split *(optional)* | NUTS and HMC ported as stateless steps. `DualAveraging`, `WindowedDiag`, `WindowedFull`, … extracted from `QuadPotential*`. `InitStrategy`, plus translation of the `init=` strings. | M1 | Posterior regression tests match legacy NUTS. Every legacy `init` string maps to an initialization plus NUTS's `mass_matrix_adapter`. |
 | **M3** Output and monitoring | `RawDraws`, `DrawBatch` and bundle `postprocess`. The `Storage` and `Monitor` base classes and their contracts, finalized here. Two storages: in-memory (`DataTreeStorage`, the default) and zarr (`ZarrStorage`); both persist the sampler state. Monitors: a progress bar and log lines matching today's, a `FileMonitor` that is the default in non-interactive sessions, and the adapter that keeps `callback=` working during its deprecation. | M1 | Steps run through `LegacyStep` produce the same `DataTree` on the old and new output paths. Both storages pass the kit's storage checks, including the checkpoint round trip. Without a terminal (a batch job), the default monitor writes progress to a file. |
@@ -349,7 +349,7 @@ def sample(
     step: Step | BlockedStep | Sequence[Step | BlockedStep] | None = None,  # legacy steps run via LegacyStep
     sampler: Sampler | str | None = None,
     initvals: StartDict | Sequence[StartDict | None] | None = None,
-    init: InitStrategy | InitPipeline | None = None,   # None → step.default_init(); strings are deprecated
+    init: InitStrategy | None = None,          # a stage or a pipeline; None → step.default_init(); strings are deprecated
     schedule: Schedule | None = None,
     storage: Storage | None = None,
     monitor: Monitor | Sequence[Monitor] | None = None,
@@ -491,18 +491,18 @@ Every sampler's `setup` calls `prepare`, PyMC's included:
 def prepare(model, request, *, Bundle, vars=None, requirements, init, per_chain=1) -> Prepared:
     # 1. Compile once, in this process: the sampler's bundle and one per initialization stage,
     #    all from the same transformed model, through one cache
-    bundles = BundleCache(
-        model, transform=request.model_transform, compile_kwargs=request.compile_kwargs
+    bundles = bundle_cache(                                    # PyMC's BundleCache, over the step's variables
+        model, vars, transform=request.model_transform, compile_kwargs=request.compile_kwargs
     )
-    bundle = bundles.get(Bundle, vars)                         # backend= already folded in
+    bundle = bundles.get(Bundle)                               # backend= already folded in
     check_space(requirements, bundle.space)
 
     # 2. Initialization, before any state exists
     rngs = get_random_generator(request.random_seed).spawn(request.chains)   # one stream per chain, as today
     seeds = [rng.integers(2**30) for rng in rngs]              # as today; the chains continue on rngs
-    dist = None
-    for stage in init.stages:                                  # stages[0] is the root
-        dist = stage(bundles.get(stage.Bundle, vars), dist, seed=seeds[0])
+    if not init.root:
+        init = SupportPoint() >> init
+    dist = init(bundles, None, seed=seeds[0])                  # a pipeline is a stage; it seeds its own stages
     positions = (
         dist.draw(seeds) if per_chain == 1                     # (chains, ndim)
         else np.stack([dist.draw(spawn_seeds(seed, per_chain)) for seed in seeds])   # SMC: (chains, per_chain, ndim)
@@ -511,7 +511,7 @@ def prepare(model, request, *, Bundle, vars=None, requirements, init, per_chain=
     return Prepared(bundle=bundle, init_result=init_result, rngs=rngs, seeds=tuple(seeds))
 ```
 
-**Seeds are derived exactly as today** (`pymc/sampling/mcmc.py:921-922`). Each chain's generator first gives one integer seed, and initialization uses only those seeds. The final draw gives chain i the i-th seed. Stages that run once for all chains, such as ADVI, use the first chain's seed, as `init_nuts` does today. Each chain then continues on its own generator. This is what lets legacy steps on the new stack reproduce today's draws for the same seed, which is an exit criterion of M4.
+**Seeds are derived exactly as today** (`pymc/sampling/mcmc.py:921-922`). Each chain's generator first gives one integer seed, and initialization uses only those seeds. The final draw gives chain i the i-th seed. The pipeline runs once for all chains, with the first chain's seed, and gives each of its stages a seed of its own from it (see [Drawing the starting positions](#drawing-the-starting-positions)). Each chain then continues on its own generator. This is what lets legacy steps on the new stack reproduce today's draws for the same seed, which is an exit criterion of M4.
 
 The flow is the same for PyMC's samplers and for external libraries. Only `setup` and `start` differ.
 
@@ -718,10 +718,11 @@ What it can't do:
 
 ```python
 class Step(ABC, Generic[StateT, BundleT, ParamsT, SignalsT]):
-    State: ClassVar[type[StateT]]
-    Bundle: ClassVar[type[BundleT]]
-    Params: ClassVar[type[ParamsT]]          # what adapters may tune
-    Signals: ClassVar[type[SignalsT]]        # what each step offers to adapters
+    # Set as class attributes, but not declared ClassVar: a ClassVar can't hold a type variable
+    State: type[StateT]
+    Bundle: type[BundleT]
+    Params: type[ParamsT]                    # what adapters may tune
+    Signals: type[SignalsT]                  # what each step offers to adapters
     stats: ClassVar[Mapping[str, Stat]]      # every statistic transition() returns
     requirements: ClassVar[Requirements]
     adaptation_settings: ClassVar[tuple[str, ...]] = ()   # settings that only configure default_adapters
@@ -734,7 +735,7 @@ class Step(ABC, Generic[StateT, BundleT, ParamsT, SignalsT]):
     @classmethod
     def competence(cls, var, has_grad) -> Competence: ...
     def default_params(self, bundle: BundleT, init_result: InitResult) -> ParamsT: ...
-    def default_init(self) -> InitStrategy | InitPipeline: ...
+    def default_init(self) -> InitStrategy: ...                        # a stage or a pipeline
     def default_adapters(self) -> tuple[Adapter | OnBlock, ...]: ...   # bound to this step's own fields
     def default_sampler(self, cores: int | None, chains: int | None) -> StepSampler:
         return default_step_sampler(cores, chains)       # today's choice; see "PyMC's samplers in v1"
@@ -1061,24 +1062,34 @@ class CompiledBundle(ABC):
               transform: Callable[[Model], Model] | None = None,
               compile_kwargs: dict | None = None) -> Self: ...
 
+    @abstractmethod
     def postprocess(self, raw: RawDraws) -> DrawBatch: ...    # unravel, untransform, deterministics
+    @abstractmethod
     def output_layout(self) -> OutputLayout: ...              # what postprocess produces: names, shapes, dims
-    def clone(self) -> Self: ...          # independent function storage; default: Function.copy() on every field
+    def clone(self) -> Self: ...          # for threads; added later (see Threads: not supported in v1)
 ```
 
-Concrete bundles are typed dataclasses. The fields document exactly which callables exist and with what signature, and `.functions` exposes them as a mapping for generic code.
+Concrete bundles are typed dataclasses. The fields document exactly which callables exist and with what signature, and `.functions` exposes them as a mapping for generic code. Its default lists the fields that hold a callable. A bundle that isn't a dataclass overrides it.
+
+`CompiledBundle` isn't a dataclass, so a dataclass bundle doesn't inherit `space` and `fingerprint` as fields: it declares them itself.
 
 ```python
 @dataclass(frozen=True)
 class LogpBundle(CompiledBundle):
+    space: ModelSpace
+    fingerprint: str
     logp: Callable[[np.ndarray, RaveledVars | None], float]
 
 @dataclass(frozen=True)
 class GradBundle(CompiledBundle):
+    space: ModelSpace
+    fingerprint: str
     logp_dlogp: Callable[[np.ndarray, RaveledVars | None], tuple[float, np.ndarray]]
 
 @dataclass(frozen=True)
 class TemperedBundle(CompiledBundle):          # SMCSampler's
+    space: ModelSpace
+    fingerprint: str
     prior_logp_batch: Callable[[np.ndarray], np.ndarray]
     loglik_batch: Callable[[np.ndarray], np.ndarray]
 ```
@@ -1093,19 +1104,30 @@ The bundle records which space its callables operate in, so steps never have to 
 @dataclass(frozen=True)
 class VarSpace:
     name: str
-    shape: tuple[int, ...]
+    shape: tuple[int, ...]          # in the bundle's space, i.e. after the transform
     dtype: np.dtype
-    transform: Transform | None     # None → sampled on the original scale
+    start: int                      # its offset in the flat position vector
+    transform: str | None           # the transform's name, e.g. "log"; None → sampled on the original scale
     constrained: bool               # bounded support with no transform applied
     discrete: bool
 
+    @property
+    def size(self) -> int: ...
+    @property
+    def slice(self) -> slice: ...   # where it is in the flat position vector
+
 @dataclass(frozen=True)
 class ModelSpace:
-    vars: tuple[VarSpace, ...]      # the step's block, in ravel order
-    ravel: RavelInfo                # slices and shapes into the flat position vector
+    vars: tuple[VarSpace, ...]      # the step's block, in ravel order, laid out contiguously
     jacobian: bool                  # whether logp includes the transforms' log-Jacobian
-    ndim: int
+
+    @property
+    def ndim(self) -> int: ...      # the length of the flat position vector
+    def point_map_info(self) -> tuple[...]: ...   # the layout as RaveledVars.point_map_info
 ```
+
+- **A space holds plain values only**, because it is recorded, compared and sent to workers. The transform is named, not held.
+- **Each variable records its offset**, so the space is the ravel layout itself: `var.slice` finds a variable in the flat vector, and `point_map_info()` gives `DictToArrayBijection` the same layout. `ModelSpace` checks that the offsets are contiguous.
 
 What this enables:
 
@@ -1155,7 +1177,11 @@ PyTensor `Function`s aren't reentrant. Each one owns its input and output storag
 
 Processes avoid the problem, because each worker unpickles its own copy. So the v1 position is: **parallelism is process-based, and thread-based samplers aren't supported yet.**
 
-The contract still includes `clone()`, with a default implementation that calls `Function.copy()` on every field, and it is samplers that decide when to clone, not step authors. A thread-based sampler, useful with free-threaded Python, can then be added later without changing any step or bundle.
+The contract will include `clone()`, which gives a caller its own copy of a bundle for each thread. It is samplers that decide when to clone, not step authors.
+
+- **`Function.copy()` alone isn't enough.** A copy gets its own input and output storage, but it still shares the shared variables that the function updates. So two clones would still advance each other's RNGs.
+- **So the default copies each function with `copy(swap=...)`.** The swap replaces each shared variable the function updates with a new one that holds a copy of its value. `SharedVariable.clone()` doesn't work for this, because the clone keeps the same container.
+- **`clone()` is added together with the first code that calls a bundle from several threads.** That is the conformance kit's sharded `comm` (see [How it is generic](#how-it-is-generic)), unless a thread-based sampler comes first. Adding a method with a default then doesn't break any bundle written before it. So a thread-based sampler, useful with free-threaded Python, can be added later without changing any step or bundle.
 
 ## Initialization
 
@@ -1181,15 +1207,21 @@ class InitialDistribution(ABC):            # what a stage returns, and the next 
     def draw(self, seeds: Sequence[int]) -> np.ndarray: ...    # one point per seed: (len(seeds), ndim)
 
 
-class InitStrategy(ABC):                   # one stage
-    Bundle: ClassVar[type[CompiledBundle]]
-    root: ClassVar[bool] = False                          # True for SupportPoint and PriorDraw, False otherwise
-    provides_approximation: ClassVar[bool] = False        # True for ADVI, Pathfinder, Laplace
+class InitStrategy(ABC):                   # one stage, or a pipeline of them
+    Bundle: ClassVar[type[CompiledBundle]] # the bundle a single stage uses; a pipeline has none
+
+    # A single stage overrides these with class attributes (root = True); a pipeline derives them
+    @property
+    def root(self) -> bool: ...                     # starts from the model alone: SupportPoint, PriorDraw
+    @property
+    def provides_approximation(self) -> bool: ...   # ADVI, Pathfinder, Laplace
+    @property
+    def forwards_approximation(self) -> bool: ...   # passes its upstream's approximation on: Jitter
 
     @abstractmethod
     def __call__(self,
-        bundle,
-        upstream: InitialDistribution | None,    # None only for a root
+        bundles: BundleCache,                  # it asks for its own bundle: bundles.get(self.Bundle)
+        upstream: InitialDistribution | None,  # None only for a root
         seed: int,
     ) -> InitialDistribution: ...
 
@@ -1197,9 +1229,8 @@ class InitStrategy(ABC):                   # one stage
 
 
 @dataclass(frozen=True)
-class InitPipeline:                        # stage >> stage >> ...
-    stages: tuple[InitStrategy, ...]       # stages[0] is a root
-    def __rshift__(self, other: InitStrategy) -> "InitPipeline": ...
+class InitPipeline(InitStrategy):          # stage >> stage >> ...; itself a stage
+    stages: tuple[InitStrategy, ...]       # flattened; only stages[0] may be a root
 
 
 @dataclass(frozen=True)
@@ -1244,7 +1275,7 @@ pm.sample(step=CompoundStep((nuts, mh)), init=init)
 ```
 
 - **The sets share one root**, which comes first in the pipeline. So `initvals` work as they do for any pipeline, and each set's pipeline has no root of its own.
-- **Each set's pipeline refines only its variables.** While it runs, the other variables stay at the root's point, as a compound block's do through `cond`. Its bundles are built for its variables only (`bundles.get(stage.Bundle, vars)`, as in `prepare`), and each stage's requirements are checked against them. Variables in no set keep the root's values.
+- **Each set's pipeline refines only its variables.** While it runs, the other variables stay at the root's point, as a compound block's do through `cond`. Its stages receive a cache over its variables only (`bundles.restrict(vars)`), so their bundles are built for those variables, and each stage's requirements are checked against them. Variables in no set keep the root's values.
 - **The sets must be disjoint.** A set can also be named by a block of a compound step, as with adapters: `CompoundInit({nuts: Pathfinder()})` covers the variables `nuts` samples.
 - **It returns one distribution over every variable**, in the step's space, so later stages and the final draw work as usual: `... >> CompoundInit(...) >> Jitter(0.1)`.
 - **It provides an approximation for the variables whose pipeline provides one**, and its `Approximation.vars` lists them. `check_schedule` checks an adapter that needs one against its block's variables: `WindowedDiag(from_approx=True).on(nuts)` needs the set that covers `nuts`'s variables to provide an approximation.
@@ -1254,6 +1285,19 @@ pm.sample(step=CompoundStep((nuts, mh)), init=init)
 ### How stages reach the model
 
 - A stage declares its `Bundle`, as a step does. Every bundle, the step's and each stage's, is built from the same transformed model, through one build cache. A callable that several bundles need, such as the log density and gradient that both NUTS and Pathfinder use, compiles once.
+- **A stage receives the cache, not a bundle**, and asks it for its own: `bundles.get(self.Bundle)`. So a stage that runs other stages, such as `CompoundInit`, can hand each of them a cache over fewer variables.
+
+  ```python
+  class BundleCache(ABC):                    # one per run, in the calling process only
+      model: Model                           # after model_transform
+      compile_kwargs: Mapping[str, Any]      # backend= already folded in
+      vars: tuple[Variable, ...] | None      # the variables it covers; None: every free variable
+
+      def get(self, Bundle: type[BundleT], vars=None) -> BundleT: ...   # built on the first request; None: its vars
+      def restrict(self, vars) -> "BundleCache": ...                    # fewer variables, sharing the bundles
+  ```
+
+  `get` and `restrict` raise for a variable the cache doesn't cover.
 - So what a stage returns is always in the space the step samples in. A stage holding the untransformed model couldn't guarantee that: under a `model_transform` that marginalizes a variable, it would still optimize that variable.
 - A stage that needs the model itself declares `ModelBundle`. A native Pathfinder declares a bundle with `logp_dlogp` and a batched log density. A wrapper around the current pymc-extras implementation, which takes a model, can declare `ModelBundle` until it is ported.
 - Initialization runs in the calling process, so the stages' bundles never travel to workers.
@@ -1273,13 +1317,19 @@ What initialization learns can still shape the run, in two ways that don't invol
   - adaptation can need every chain's start: today, `adapt_diag` starts its running estimate from their mean (`pymc/sampling/mcmc.py:1893`);
   - Pathfinder's resampling should draw without replacement across chains;
   - a distribution can hold compiled functions or JAX state, which no worker needs.
-- **Seeds:** initialization only uses the integer seeds derived from the chains' generators (see [Body](#body)). The final draw gives chain i the i-th seed. The stages that run once for all chains use the first chain's seed, as `init_nuts` does today. A stage that needs more randomness spawns child seeds from its own.
+- **Seeds:** initialization only uses the integer seeds derived from the chains' generators (see [Body](#body)). The final draw gives chain i the i-th seed. The pipeline runs once for all chains, with the first chain's seed, and every stage in it gets a seed of its own:
+  - the last stage gets the pipeline's seed;
+  - each earlier stage gets a seed derived from the one after it, by `upstream_seed(seed)`.
+
+  Pipelines are flattened, so no two stages share a seed, and `a >> (b >> c)` seeds its stages as `(a >> b) >> c` does. A stage that runs other stages, such as `CompoundInit`, derives their seeds from its own in the same way, and a stage that needs several streams spawns them from its own seed.
+
+  The last stage keeps the first chain's seed because that is what today's `init` strings do with their one random stage: `"advi"` and `"advi_map"` fit ADVI with it, and `"jitter+map"` jitters MAP's start with it. The stages before it in their translations, `SupportPoint()` and `MAP()`, use no randomness. So each translated stage runs with the seed it runs with today.
 - The seeds are integers, not generators, because today's initial-point function is reseeded from an integer (`reseed_rngs`), and that is what reproduces today's draws.
 
 ### Hand-off to adaptation
 
 - The `InitResult` is what `step.default_params(bundle, init_result)` and `adapter.init(current, init_result)` read. Some adapters use the positions: today's `"jitter+adapt_diag"` starts its running estimate from their mean. Others use the approximation: today's `"advi+adapt_diag"` becomes `SupportPoint() >> ADVI()` plus `WindowedDiag(from_approx=True)`.
-- **Declared output:** each stage declares whether it provides an approximation of the posterior or only starting positions. A pipeline provides one if any stage does and the later stages pass it on, as `Jitter` does. `check_schedule` uses the declaration: an adapter that needs the approximation is rejected at setup when initialization can't provide one. For example, `init=SupportPoint(jitter=True)` with `WindowedDiag(from_approx=True)` fails with "SupportPoint provides starting points only; WindowedDiag(from_approx=True) needs an approximation, for example from ADVI(), Pathfinder() or MAP()". This follows the `returns_posterior` flag of Jesse Grabowski's [inference-configuration sketch](https://gist.github.com/jessegrabowski/9918bb7b4cd7cc6243a39183b826b71f).
+- **Declared output:** each stage declares whether it provides an approximation of the posterior or only starting positions. A pipeline provides one if a stage does and every stage after it either provides its own or passes it on, as `Jitter` does (`forwards_approximation`). `check_schedule` uses the declaration: an adapter that needs the approximation is rejected at setup when initialization can't provide one. For example, `init=SupportPoint(jitter=True)` with `WindowedDiag(from_approx=True)` fails with "SupportPoint provides starting points only; WindowedDiag(from_approx=True) needs an approximation, for example from ADVI(), Pathfinder() or MAP()". This follows the `returns_posterior` flag of Jesse Grabowski's [inference-configuration sketch](https://gist.github.com/jessegrabowski/9918bb7b4cd7cc6243a39183b826b71f).
 
 ## Adaptation and schedules
 
@@ -1660,12 +1710,30 @@ Before it, setup rejects an explicit schedule passed together with `draws`, `tun
 ### Stop conditions
 
 ```python
-class StopCondition(Protocol):
-    scope: Literal["chain", "run"]
+class RunView(Protocol):                 # a read-only view of the draws stored so far
+    def to_datatree(self) -> DataTree: ...
+
+
+class StopCondition(ABC):
+    @property
+    @abstractmethod
+    def scope(self) -> Literal["chain", "run"]: ...
+    @abstractmethod
     def done(self, progress: PhaseProgress, run: RunView | None) -> bool: ...
+    @abstractmethod
     def max_iterations(self) -> int | None: ...   # the bound it sets on a phase, if any
-    def __or__(self, other: "StopCondition") -> "StopCondition": ...
-    def __and__(self, other: "StopCondition") -> "StopCondition": ...
+
+    def __or__(self, other: "StopCondition") -> "AnyOf": ...    # AnyOf((self, other))
+    def __and__(self, other: "StopCondition") -> "AllOf": ...   # AllOf((self, other))
+
+
+@dataclass(frozen=True)
+class AnyOf(StopCondition):              # a | b | ...: done when any part is
+    conditions: tuple[StopCondition, ...]
+
+@dataclass(frozen=True)
+class AllOf(StopCondition):              # a & b & ...: done when every part is
+    conditions: tuple[StopCondition, ...]
 
 
 @dataclass(frozen=True)
@@ -1673,10 +1741,13 @@ class PhaseProgress:                     # one chain's position in the schedule
     phase_idx: int
     iteration: int = 0                   # iterations done in this phase
     elapsed: float = 0.0                 # seconds spent in this phase, across resumes
-    def advance(self) -> Self: ...       # one more iteration; elapsed from a monotonic clock
+    def advance(self, seconds: float) -> Self: ...   # one more iteration, which took `seconds`
 ```
 
 - **Built-in conditions:** `Iterations(n)`, `EssAtLeast(400, var_names=...)`, `WallTime(minutes=30)`.
+- **A condition subclasses `StopCondition`**, and gets `|` and `&` from it, as a stage gets `>>` from `InitStrategy`. Whoever writes a condition imports `PhaseProgress` from PyMC anyway, so a protocol would spare them nothing.
+- **Combinations flatten:** `(a | b) | c` and `a | (b | c)` are both `AnyOf((a, b, c))`. An empty combination raises.
+- **The loop measures the time, and `PhaseProgress` only adds it up.** `advance(seconds)` takes how long the iteration took. So `PhaseProgress` stays a plain value that a checkpoint saves whole, with no clock reading in it, which a resumed run couldn't use anyway. Tests can also drive `WallTime` without a clock.
 - **Every phase is bounded.** Its stop condition must set a maximum number of iterations, so `max_iterations()` isn't `None`, and setup raises for a phase that has none (see [Validation](#validation)). So storage can allocate each chain's arrays for the whole run at `begin`, and trim them in `finalize`, and arrays never grow during a run (see [Storage](#storage)).
   - `Iterations(n)` sets `n`. `EssAtLeast` and `WallTime` set none, so a phase combines them with one: `Iterations(5000) | EssAtLeast(400)`.
   - `a | b` is bounded if either part is, by the smaller bound. `a & b` is bounded only if both parts are, by the larger one.
@@ -2130,7 +2201,8 @@ class Sampler(ABC, Generic[SpecT, CkptT]):
     name: ClassVar[str]                          # its name in the plugin registry and in checkpoints
     capabilities: ClassVar[SamplerCapabilities]
     accepts: ClassVar[frozenset[str]]            # the arguments of pymc.sample it uses; the others raise
-    checkpoint_codec: ClassVar[CheckpointCodec[CkptT]]   # how its checkpoints are stored
+    checkpoint_codec: CheckpointCodec[CkptT]     # how its checkpoints are stored; not a ClassVar,
+                                                 # which can't hold a type variable
 
     def __init__(self, **config): ...            # typed, immutable settings
 
@@ -2170,20 +2242,23 @@ class StepSampler(Sampler[StepRunSpec, ControlPoint]):   # InlineSampler, Proces
         return None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class SampleRequest:                             # pymc.sample's arguments after translation; nothing resolved
     draws: int
     tune: int | None
-    chains: int                                  # chains=, else sampler.default_chains(cores); set before setup
+    chains: int | None                           # chains=, else sampler.default_chains(cores); set before setup
     cores: int | None                            # chooses the default sampler, then goes to the sampler
     random_seed: RandomState
     step: Step | None
     initvals: StartDict | Sequence[StartDict | None] | None
-    init: InitStrategy | InitPipeline | None
+    init: InitStrategy | None                    # one stage, or a pipeline of them
     schedule: Schedule | None
     model_transform: Callable[[Model], Model] | None
     compile_kwargs: dict                         # backend= already folded in
-    ...                                          # sampler, storage, monitor, progressbar
+    sampler: Sampler | str | None
+    storage: Storage | None
+    monitor: Monitor | Sequence[Monitor] | None
+    progressbar: bool | ProgressBarOptions
     given: frozenset[str]                        # the arguments the user passed
 
 
@@ -2224,6 +2299,7 @@ class CheckpointCodec(Protocol[CkptT]):
   A library can also write its own codec. `Encoded`, arrays plus JSON, is what storage writes (see [Serialization, checkpoints and resume](#serialization-checkpoints-and-resume)).
 
 - **`setup`, `start` and `checkpoint_codec` are required.** `record`, `resume`, `extend`, `default_chains` and `StepSampler`'s hooks are optional. A sampler without `resume` produces runs that can be restarted but not resumed, and a sampler without `extend` produces runs that can't be extended (see [Extending a finished run](#extending-a-finished-run)).
+  - An optional operation that a sampler, a run handle or a storage doesn't support raises `UnsupportedControl`, from `pymc.exceptions`. It is a `NotImplementedError` that names the operation and who doesn't support it, such as `'resume' is not supported by 'nutpie'`.
 - **There is no separate contract for samplers that run their own loop.** `Sampler` is that contract, and PyMC's samplers are its first subclass, `StepSampler`. So `start_sampling` never needs to know what a step is: it calls `setup`, then `start` (see [Body](#body)).
 - **`setup` does everything slow, and validates first.** It compiles, initializes and builds the starting states, so `start` can return at once. Whatever can be checked without compiling is checked first: `StepSampler.setup` checks the schedule before it compiles anything, so a mistake raises in a second instead of after minutes of compilation or ADVI.
 - **Every `setup` calls `prepare`, PyMC's included.** It is the shared middle: the bundle cache with `model_transform` and the backend, the space check, initialization and the seeds. So these settings mean the same thing with every sampler. The conformance kit checks that a sampler honours the ones it accepts (see [Conformance kit](#conformance-kit)).
@@ -2405,6 +2481,7 @@ def run_chain(
         return                                       # resuming a chain that had already ended
     state = step.init(start.state, bundle)
     progress = start.progress
+    lap = stopwatch()                            # lap(): the seconds since its last call
     tuned: set[tuple[int | None, str]] = set()   # hyperparameters an earlier phase tuned
     for phase_idx, resolved_phase in enumerate(schedule):
         # Set up the phase's adapters. Those tuned here for the first time get the init_result
@@ -2444,10 +2521,11 @@ def run_chain(
                     for slot, adapter_state in zip(resolved_phase.slots, adapter_states)
                 },
             )
-            progress = progress.advance()
+            progress = progress.advance(lap())
             point = ControlPoint(progress=progress, state=state, adapter_states=adapter_states)
             recorder.record(resolved_phase.phase, point, stats)
             command = yield point
+            lap()                                    # time spent paused doesn't count
         # The phase ends: fix the tuned values, and save them in a checkpoint
         state = with_params(
             state,
@@ -2588,12 +2666,20 @@ How `ProcessSampler` works:
 `Sampler.start` returns a `RunHandle` at once. A sampler with worker processes, threads or a device of its own runs in the background from then on. One that runs its chains in the calling thread, such as `InlineSampler`, runs while `result()` or `wait_async()` drives it (see [How `InlineSampler` runs](#pymcs-samplers-in-v1)). The handle is the user's view of the run: its status, its progress, the controls, and its result. `pymc.sample` is `start_sampling(...).result()`, so most users never see the handle.
 
 ```python
-class RunHandle:
-    status: Literal["pending", "running", "paused", "stopping",
+RunStatus = Literal["pending", "running", "paused", "stopping",
                     "finished", "stopped", "cancelled", "failed"]
-    capabilities: SamplerCapabilities
 
-    # Controls; each raises UnsupportedControl unless capabilities.controls lists it
+
+class RunHandle(ABC):                    # each sampler, or PyMC's helper for external runs, subclasses it
+    @property
+    @abstractmethod
+    def status(self) -> RunStatus: ...
+    @property
+    @abstractmethod
+    def capabilities(self) -> SamplerCapabilities: ...
+
+    # Controls; by default each raises UnsupportedControl. A handle overrides those its
+    # sampler's capabilities.controls lists
     def pause(self) -> None: ...
     def resume(self) -> None: ...
     def stop(self) -> None: ...          # checkpoints every chain, then ends the run: resumable
@@ -2610,7 +2696,7 @@ class RunHandle:
 
     # Scoping the run to a with block
     def __enter__(self) -> Self: ...
-    def __exit__(self, *exc) -> None: ...                               # stops the run if it is still going
+    def __exit__(self, *exc) -> None: ...   # ends a run still going and waits for it; never raises over exc
 ```
 
 **The status.**
@@ -2658,6 +2744,10 @@ with pm.start_sampling(draws=2000, storage=ZarrStorage("run.zarr")) as handle:
 ```
 
 Without it, an exception raised between `start_sampling` and `result` would leave worker processes sampling in the background until the interpreter exits. The block stops the run rather than cancelling it, so the draws are kept and the run can be resumed. Leaving the block after the run is done does nothing.
+
+- **`stop()` and `cancel()` return at once, so `__exit__` waits** until the status is final. When the block exits, the workers have exited and storage is finalized, as after `result()`.
+- **A run that can't be stopped is cancelled**, when its sampler supports `cancel` but not `stop`, such as nutpie, which keeps no checkpoints. A run that supports neither is left to finish: `__exit__` warns, and returns without waiting.
+- **`__exit__` never hides an exception from the block.** It returns `None`, so the exception propagates. An error while ending the run is logged, and raised only when the block itself raised nothing.
 
 **Threads and Pyodide.**
 
@@ -2909,16 +2999,18 @@ def run_smc_chain(kernel, bundle, schedule, threshold, recorder, start: SMCCheck
         return                                   # resuming a chain that had already ended
     state = with_log_densities(start.state, bundle)   # loglik and logprior; again on resume, for the rebuilt bundle
     progress, stage_stats = start.progress, start.stage_stats   # {} for a fresh chain
+    lap = stopwatch()
     if start.boundary != "phase_end":            # the stages hadn't ended yet
         while state.beta < 1 and not stages.phase.until.done(progress, run=None):
             state = reweight(state, threshold)   # the next beta, by bisection on the ESS; adds to the evidence
             state = kernel.tune(resample(state)) # resampled with state.rng
             state, stats = kernel.mutate(state, bundle)
-            progress = progress.advance()
+            progress = progress.advance(lap())
             stage_stats = append_stage(stage_stats, {**stats, "beta": state.beta})
             point = SMCCheckpoint(progress=progress, state=state, stage_stats=stage_stats)
             recorder.record(stages.phase, point, stats)    # progress and stats; this phase stores no draws
             yield point                          # a control point: pause, stop, checkpoint
+            lap()
         recorder.checkpoint(
             SMCCheckpoint(progress=progress, state=state, stage_stats=stage_stats, boundary="phase_end")
         )
@@ -3101,11 +3193,15 @@ PyMC finds installed plugins with `importlib.metadata.entry_points(group="pymc.s
 
 The dependency is on **the contract**, not on PyMC releases.
 
-- PyMC exposes a separate integer, `pymc.sampling.api.API_VERSION`. It is bumped only when the extension contracts change, with a deprecation window. The same idea is used by `__array_api_version__` and DLPack versions.
-- The adapter module imports PyMC lazily, so the plugin library still works without PyMC installed. It reads `API_VERSION` and picks the matching adapter, so introspect-and-dispatch works and there is no permanent dependency:
+- PyMC exposes a separate integer, `pymc.api.API_VERSION`. It is bumped only when the extension contracts change, with a deprecation window. The same idea is used by `__array_api_version__` and DLPack versions.
+- **`pymc.api` is the one place to import the contracts from.** Each contract is defined in the module it belongs to, such as `pymc.step_methods.base`, `pymc.storage.base` or `pymc.tuning.schedule`, and `pymc.api` re-exports every one of them. A test checks that nothing is missing.
+- **The version can be read without importing PyMC.** The build copies `API_VERSION` into PyMC's package metadata, as the name of an entry point in the `pymc.api` group. `pymc/api.py` is the only place the number is written, and `setup.py` parses it without importing PyMC.
+- The adapter module imports PyMC lazily, so the plugin library still works without PyMC installed. It reads the version and picks the matching adapter, so introspect-and-dispatch works and there is no permanent dependency:
 
   ```python
-  api = pymc.sampling.api.API_VERSION
+  from importlib.metadata import entry_points
+
+  api = max(int(ep.name) for ep in entry_points(group="pymc.api"))   # or pymc.api.API_VERSION
   NutpieSampler = _SamplerV2 if api >= 2 else _SamplerV1
   ```
 - The library's CI runs PyMC's conformance kit against each PyMC version it supports.
@@ -3310,7 +3406,7 @@ A step is a mathematical object, a Markov kernel, so it can be tested in isolati
 
 **What they cost**
 
-- **Clashes with legacy names during migration.** `BlockedStep`, `ArrayStep` and `CompoundStep` already exist in `pymc.step_methods`. The new types need their own namespace (`pymc.sampling.api`). The new compound type also needs a name that doesn't shadow the legacy `CompoundStep` while both exist, for example `GibbsStep`. This document calls it `CompoundStep` for readability.
+- **Clashes with legacy names during migration.** `BlockedStep`, `ArrayStep` and `CompoundStep` already exist in `pymc.step_methods`. The new types live in new modules, such as `pymc.step_methods.base`, and are imported from `pymc.api`. The new compound type also needs a name that doesn't shadow the legacy `CompoundStep` while both exist, for example `GibbsStep`. This document calls it `CompoundStep` for readability.
 - **The transition method can't also be called `step`**, or generic code reads `step.step(state, bundle)`. This document calls it `transition`.
 - **Elsewhere, "sampler" often means the algorithm**, as in "the NUTS sampler", or emcee's `EnsembleSampler`. Some readers will expect `Sampler` to be the algorithm.
 
