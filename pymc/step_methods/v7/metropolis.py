@@ -60,7 +60,7 @@ class MetropolisSignals(Signal):
 
 @dataclass(frozen=True)
 class MetropolisState(StepState[MetropolisParams]):
-    logp: float | None = None  # the log density at the position
+    logp: float | None = None  # the log density at the position, in the bundle's dtype
     order: np.ndarray | None = None  # the order of the elementwise updates, shuffled each time
 
 
@@ -78,6 +78,30 @@ def _draw(proposal: str, S: np.ndarray, chol: np.ndarray | None, rng: np.random.
         size = np.size(S)
         return (rng.standard_exponential(size=size) - rng.standard_exponential(size=size)) * S
     return rng.poisson(lam=S, size=np.size(S)) - S
+
+
+def _logp(bundle: LogpBundle, x: np.ndarray) -> Any:
+    """The log density, as a scalar of its own dtype.
+
+    In float32, legacy's difference of two log densities is a float32 difference.
+    """
+    return np.asarray(bundle.logp(x))[()]
+
+
+def _in_var_dtypes(x: np.ndarray, bundle: LogpBundle) -> np.ndarray:
+    """Each coordinate rounded to its variable's dtype, as legacy's point dict rounds it.
+
+    It matters when the block's raveled dtype is wider than a variable's, as for a float32
+    variable next to an integer one. The log density doesn't change: its graph casts each
+    variable to its dtype.
+    """
+    vars = bundle.space.vars
+    if all(var.dtype == x.dtype for var in vars):
+        return x
+    rounded = x.copy()
+    for var in vars:
+        rounded[var.slice] = x[var.slice].astype(var.dtype)
+    return rounded
 
 
 def _accept(log_ratio: float, rng: np.random.Generator) -> bool:
@@ -184,7 +208,7 @@ class Metropolis(Step[MetropolisState, LogpBundle, MetropolisParams, MetropolisS
     def init(self, state: MetropolisState, bundle: LogpBundle) -> MetropolisState:
         changes: dict[str, Any] = {}
         if state.logp is None:
-            changes["logp"] = float(bundle.logp(state.position))
+            changes["logp"] = _logp(bundle, state.position)
         if state.order is None:
             k = bundle.space.ndim if self._elementwise(bundle) else 1
             changes["order"] = np.arange(k, dtype=int)
@@ -224,7 +248,7 @@ class Metropolis(Step[MetropolisState, LogpBundle, MetropolisParams, MetropolisS
             rng.shuffle(order)
             for i in order:
                 trial[i] = q[i]
-                trial_logp = float(bundle.logp(trial))
+                trial_logp = _logp(bundle, trial)
                 log_ratios[i] = trial_logp - logp
                 accepted[i] = _accept(log_ratios[i], rng)
                 if accepted[i]:
@@ -234,7 +258,7 @@ class Metropolis(Step[MetropolisState, LogpBundle, MetropolisParams, MetropolisS
                     trial[i] = current[i]
             position = trial
         else:
-            proposal_logp = float(bundle.logp(q))
+            proposal_logp = _logp(bundle, q)
             log_ratios[0] = proposal_logp - logp
             accepted[0] = _accept(log_ratios[0], rng)
             position, logp = (q, proposal_logp) if accepted[0] else (q0, logp)
@@ -246,6 +270,9 @@ class Metropolis(Step[MetropolisState, LogpBundle, MetropolisParams, MetropolisS
             "scaling": float(np.mean(scaling)),
         }
         new = state.replace(
-            position=position, logp=logp, order=order, iteration=state.iteration + 1
+            position=_in_var_dtypes(position, bundle),
+            logp=logp,
+            order=order,
+            iteration=state.iteration + 1,
         )
         return new, stats, MetropolisSignals(accepted=accepted, accept_prob=accept)

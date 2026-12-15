@@ -88,7 +88,7 @@ class MALA(Step[MALAState, GradBundle, MALAParams, MALASignals]):
     def transition(self, state, bundle):
         h, x, rng = state.params.step_size, state.position, state.rng
         forward = x + 0.5 * h**2 * state.grad
-        y = forward + h * rng.standard_normal(x.shape)
+        y = (forward + h * rng.standard_normal(x.shape)).astype(x.dtype)
         logp, grad = self._evaluate(bundle, y)
         backward = y + 0.5 * h**2 * grad
         log_ratio = (
