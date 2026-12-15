@@ -81,6 +81,7 @@ jobs:
             tests/comm/test_identity.py
             tests/initial_point/test_root.py
             tests/step_methods/test_legacy_paths.py
+            tests/step_methods/v7/test_metropolis.py
             tests/sampling/test_base.py
             tests/backends/test_base.py
             tests/backends/test_ndarray.py
