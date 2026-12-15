@@ -28,6 +28,8 @@ from typing import (
 
 import numpy as np
 
+from pymc.registry import recordable
+
 __all__ = ["DictToArrayBijection"]
 
 
@@ -41,6 +43,7 @@ StatShape: TypeAlias = Sequence[int | None] | None
 
 # `point_map_info` is a tuple of tuples containing `(name, shape, size, dtype)` for
 # each of the raveled variables.
+@recordable
 class RaveledVars(NamedTuple):
     data: np.ndarray
     point_map_info: tuple[tuple[str, tuple[int, ...], int, np.dtype], ...]

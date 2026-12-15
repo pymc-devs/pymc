@@ -26,6 +26,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, Generic, Literal, TypeVar, dataclass_transform
 
 from pymc.initial_point.base import InitResult
+from pymc.registry import recordable, register
 from pymc.step_methods.params import ParamRef, Signal
 
 if TYPE_CHECKING:
@@ -70,6 +71,7 @@ class Adapter(ABC, Generic[ValueT, InputsT, AdaptStateT]):
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
         dataclass(frozen=True, kw_only=True)(cls)
+        register(cls)
 
     @property
     def needs_approximation(self) -> bool:
@@ -101,6 +103,7 @@ class Adapter(ABC, Generic[ValueT, InputsT, AdaptStateT]):
         return OnBlock(block, self)
 
 
+@recordable
 @dataclass(frozen=True)
 class OnBlock:
     """An adapter put on one block of a compound step."""

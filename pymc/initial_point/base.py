@@ -50,6 +50,7 @@ from typing import ClassVar, Final
 import numpy as np
 
 from pymc.bundles.base import BundleCache, CompiledBundle, ModelSpace
+from pymc.registry import recordable
 from pymc.step_methods.covariance import Covariance
 
 __all__ = [
@@ -62,6 +63,7 @@ __all__ = [
 ]
 
 
+@recordable
 @dataclass(frozen=True)
 class Approximation:
     """A Gaussian approximation of the posterior, in the bundle's space."""
@@ -184,6 +186,7 @@ class InitPipeline(InitStrategy):
         return init_distribution
 
 
+@recordable
 @dataclass(frozen=True)
 class InitResult:
     """What the step and the adapters receive from initialization."""

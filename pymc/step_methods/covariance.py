@@ -25,11 +25,17 @@ from abc import ABC, abstractmethod
 
 import numpy as np
 
+from pymc.registry import register
+
 __all__ = ["Covariance"]
 
 
 class Covariance(ABC):
     """A covariance matrix Σ, with the operations steps and adapters need."""
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        register(cls)  # recorded in adapter states, params and approximations
 
     @abstractmethod
     def __matmul__(self, v: np.ndarray) -> np.ndarray:

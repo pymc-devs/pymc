@@ -30,6 +30,8 @@ from collections.abc import Iterable
 from dataclasses import MISSING, dataclass
 from typing import TYPE_CHECKING, Any, Generic, Self, TypeVar, dataclass_transform, overload
 
+from pymc.registry import recordable, register
+
 __all__ = [
     "Param",
     "ParamField",
@@ -78,6 +80,7 @@ def _check_field_name(cls: type, name: str) -> None:
         raise AttributeError(f"{cls.__qualname__} has no field {name!r}")
 
 
+@recordable
 @dataclass(frozen=True)
 class ParamRef(Generic[OwnerT, FieldT]):
     """A reference to a field of a :class:`Param` subclass."""
@@ -127,6 +130,7 @@ class Param:
     def __init_subclass__(cls, **kwargs: Any):
         super().__init_subclass__(**kwargs)
         _install_fields(cls, ParamField)
+        register(cls)
 
     @classmethod
     def ref_to(cls, name: str) -> ParamRef[Self, Any]:
@@ -135,6 +139,7 @@ class Param:
         return ParamRef(cls, name)
 
 
+@recordable
 @dataclass(frozen=True)
 class SignalRef(Generic[OwnerT, FieldT]):
     """A reference to a field of a :class:`Signal` subclass."""
@@ -179,6 +184,7 @@ class Signal:
     def __init_subclass__(cls, **kwargs: Any):
         super().__init_subclass__(**kwargs)
         _install_fields(cls, SignalField)
+        register(cls)
 
     @classmethod
     def ref_to(cls, name: str) -> SignalRef[Self, Any]:

@@ -38,6 +38,7 @@ import numpy.typing as npt
 from pymc.blocking import RaveledVars
 from pymc.bundles.base import BundleT, ModelSpace
 from pymc.initial_point.base import InitResult, InitStrategy
+from pymc.registry import register
 from pymc.step_methods.legacy.compound import Competence
 from pymc.step_methods.params import Param, Signal
 from pymc.tuning.adaptation import Adapter, OnBlock
@@ -138,6 +139,10 @@ class StepState(Generic[ParamsT]):
     cond: RaveledVars | None = None  # other blocks' values, inside a compound
     bundle_fingerprint: str | None = None  # which bundle the derived fields were computed with
 
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        register(cls)  # states are recorded in checkpoints
+
     @classmethod
     def new(cls, position: np.ndarray, params: ParamsT, rng: np.random.Generator) -> Self:
         """A state that ``Step.init`` hasn't completed yet."""
@@ -181,6 +186,10 @@ class Step(ABC, Generic[StateT, BundleT, ParamsT, SignalsT]):
     def __init__(self, vars: Sequence[Variable] | None = None):
         # Subclasses take their configuration as typed constructor arguments
         self.vars = None if vars is None else tuple(vars)
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        register(cls)  # steps are recorded by their constructor arguments
 
     # Setup
 

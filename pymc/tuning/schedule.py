@@ -25,6 +25,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, Protocol, TypeAlias
 
+from pymc.registry import recordable, register
 from pymc.tuning.adaptation import Adapter, OnBlock
 
 if TYPE_CHECKING:
@@ -45,6 +46,7 @@ __all__ = [
 ]
 
 
+@recordable
 @dataclass(frozen=True)
 class PhaseProgress:
     """One chain's position in the schedule."""
@@ -78,6 +80,10 @@ class StopCondition(ABC):
     ``a | b`` ends the phase when either part holds, ``a & b`` when both do. Subclasses get the
     operators from here, as an ``InitStrategy`` gets ``>>``.
     """
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        register(cls)
 
     @property
     @abstractmethod
@@ -172,6 +178,7 @@ class Iterations(StopCondition):
 _NO_ITERATIONS = Iterations(0)
 
 
+@recordable
 @dataclass(frozen=True)
 class Phase:
     """A stretch of iterations with a fixed set of adapters."""
@@ -187,6 +194,7 @@ class Phase:
 Schedule: TypeAlias = Sequence[Phase]
 
 
+@recordable
 @dataclass(frozen=True)
 class AdapterSlot:
     """An adapter of a resolved phase, with the position of the block it tunes."""
@@ -200,6 +208,7 @@ class AdapterSlot:
         return (self.block, self.adapter.param.name)
 
 
+@recordable
 @dataclass(frozen=True)
 class ResolvedPhase:
     """A phase whose adapters are resolved to slots."""
