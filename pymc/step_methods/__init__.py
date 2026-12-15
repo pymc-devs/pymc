@@ -12,8 +12,25 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
-"""Step methods."""
+"""Step methods.
 
+Today's step methods live in :mod:`pymc.step_methods.legacy`, and the v7 steps in
+:mod:`pymc.step_methods.v7`. The old module paths, such as ``pymc.step_methods.metropolis``,
+are the legacy module objects themselves, so imports, ``mock.patch`` targets and pickled class
+paths keep working.
+"""
+
+# The old module paths, imported so that attribute access such as
+# ``pm.step_methods.hmc.quadpotential`` keeps working.
+from pymc.step_methods import (
+    arraystep,
+    compound,
+    hmc,
+    metropolis,
+    slicer,
+    state,
+    step_sizes,
+)
 from pymc.step_methods.legacy.compound import BlockedStep, CompoundStep
 from pymc.step_methods.legacy.hmc import NUTS, HamiltonianMC
 from pymc.step_methods.legacy.metropolis import (
