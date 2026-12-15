@@ -26,7 +26,10 @@ from pymc.bundles.base import (
     VarSpace,
 )
 from pymc.initial_point.base import InitResult
+from pymc.monitors.base import Monitor
 from pymc.sampling.codec import decode_value, encode_value
+from pymc.sampling.spec import RunSpec
+from pymc.stats.convergence import SamplerWarning, WarningType
 from pymc.step_methods.base import Requirements, Stat, Step, StepState
 from pymc.step_methods.params import Param, ParamField, Signal, SignalField
 from pymc.tuning.adapters import AcceptanceScale
@@ -135,7 +138,9 @@ class ToyStep(Step[ToyState, NormalBundle, ToyParams, ToySignals]):
         accepted = bool(np.log(state.rng.uniform()) < log_alpha)
         new = state.replace(position=proposal, logp=logp) if accepted else state
         new = new.replace(iteration=state.iteration + 1)
-        warning = "toy warning" if self.warn_at == state.iteration else None
+        warning = None
+        if self.warn_at == state.iteration:
+            warning = SamplerWarning(WarningType.BAD_PARAMS, "toy warning", "warn")
         accept_prob = float(np.exp(log_alpha))
         stats = {"accept_prob": accept_prob, "accepted": accepted, "warning": warning}
         return new, stats, ToySignals(accept_prob=accept_prob)
@@ -167,3 +172,53 @@ class ListRecorder:
 
     def points(self):
         return [decode_value(encoded) for _, encoded, _ in self.records]
+
+
+class ValueCodec:
+    """A checkpoint codec that records points with the generic value codec."""
+
+    format = "test/1"
+
+    def encode(self, checkpoint):
+        return encode_value(checkpoint)
+
+    def decode(self, encoded, format):
+        return decode_value(encoded)
+
+
+def make_spec(schedule, chains=2, ndim=2):
+    return RunSpec(
+        description="ToyStep: [x]",
+        bundle=NormalBundle.of(ndim),
+        init_result=InitResult(positions=np.zeros((chains, ndim))),
+        schedule=tuple(schedule),
+        stats=ToyStep.stats,
+        seeds=tuple(range(chains)),
+    )
+
+
+class RecordingMonitor(Monitor):
+    """Keeps every event it receives, in order."""
+
+    progress_interval = 0.0
+
+    def __init__(self):
+        self.events = []
+
+    def on_start(self, info):
+        self.events.append(("start", info))
+
+    def on_progress(self, event):
+        self.events.append(("progress", event))
+
+    def on_phase_end(self, event):
+        self.events.append(("phase_end", event))
+
+    def on_warning(self, warning):
+        self.events.append(("warning", warning))
+
+    def on_finish(self, report):
+        self.events.append(("finish", report))
+
+    def kinds(self):
+        return [kind for kind, _ in self.events]
