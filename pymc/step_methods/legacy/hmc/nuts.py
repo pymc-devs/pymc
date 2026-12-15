@@ -24,11 +24,11 @@ from rich.progress import TextColumn
 from rich.table import Column
 
 from pymc.stats.convergence import SamplerWarning
-from pymc.step_methods.compound import Competence
-from pymc.step_methods.hmc import integration
-from pymc.step_methods.hmc.base_hmc import BaseHMC, BaseHMCState, DivergenceInfo, HMCStepData
-from pymc.step_methods.hmc.integration import IntegrationError, State
-from pymc.step_methods.state import dataclass_state
+from pymc.step_methods.legacy.compound import Competence
+from pymc.step_methods.legacy.hmc import integration
+from pymc.step_methods.legacy.hmc.base_hmc import BaseHMC, BaseHMCState, DivergenceInfo, HMCStepData
+from pymc.step_methods.legacy.hmc.integration import IntegrationError, State
+from pymc.step_methods.legacy.state import dataclass_state
 from pymc.vartypes import continuous_types
 
 __all__ = ["NUTS"]

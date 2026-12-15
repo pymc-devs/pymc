@@ -30,7 +30,7 @@ from pytensor.graph.basic import Constant
 from pymc.backends.base import IBaseTrace
 from pymc.model import Model
 from pymc.pytensorf import PointFunc
-from pymc.step_methods.compound import (
+from pymc.step_methods.legacy.compound import (
     BlockedStep,
     CompoundStep,
     StatsBijection,

@@ -20,7 +20,7 @@ import numpy as np
 
 from pymc.blocking import DictToArrayBijection, PointType, RaveledVars, StatsType
 from pymc.model import modelcontext
-from pymc.step_methods.compound import BlockedStep
+from pymc.step_methods.legacy.compound import BlockedStep
 from pymc.util import RandomGenerator, get_random_generator, get_var_name
 
 __all__ = ["ArrayStep", "ArrayStepShared", "metrop_select"]

@@ -35,7 +35,7 @@ from pymc.backends.base import BaseTrace
 from pymc.blocking import StatDtype, StatShape
 from pymc.model.core import BaseModel, modelcontext
 from pymc.stats.convergence import SamplerWarning, WarningType
-from pymc.step_methods.compound import (
+from pymc.step_methods.legacy.compound import (
     BlockedStep,
     CompoundStep,
     StatsBijection,
@@ -78,7 +78,7 @@ class ZarrChain(_ZarrChainBase, BaseTrace):
         only intended to be used as interfaces to the individual chains of
         :class:`~.ZarrTrace` objects. This means that the :class:`~.ZarrTrace` should
         be the one that creates the store that is then provided to a ``ZarrChain``.
-    stats_bijection : pymc.step_methods.compound.StatsBijection
+    stats_bijection : pymc.step_methods.legacy.compound.StatsBijection
         An object that maps between a list of step method stats and a dictionary of
         said stats with the accompanying stepper index.
     model : BaseModel
@@ -425,7 +425,7 @@ class ZarrTrace(_ZarrTraceBase):
             The number of posterior draws to use to initialize the arrays.
         tune : int
             The number of tuning steps to use to initialize the arrays.
-        step : pymc.step_methods.compound.BlockedStep | pymc.step_methods.compound.CompoundStep
+        step : pymc.step_methods.legacy.compound.BlockedStep | pymc.step_methods.legacy.compound.CompoundStep
             The step method that will be used to generate the draws and stats.
         model : pymc.model.core.Model | None
             If None, the model is taken from the ``with`` context.

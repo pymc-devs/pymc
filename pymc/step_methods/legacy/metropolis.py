@@ -39,15 +39,15 @@ from pymc.pytensorf import (
     make_shared_replacements,
     replace_rng_nodes,
 )
-from pymc.step_methods.arraystep import (
+from pymc.step_methods.legacy.arraystep import (
     ArrayStep,
     ArrayStepShared,
     PopulationArrayStepShared,
     StatsType,
     metrop_select,
 )
-from pymc.step_methods.compound import Competence, StepMethodState
-from pymc.step_methods.state import dataclass_state
+from pymc.step_methods.legacy.compound import Competence, StepMethodState
+from pymc.step_methods.legacy.state import dataclass_state
 from pymc.util import RandomGenerator, get_value_vars_from_user_vars
 from pymc.vartypes import discrete_types
 

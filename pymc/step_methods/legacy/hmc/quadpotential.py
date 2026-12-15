@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     import scipy.linalg
 
 from pymc.pytensorf import floatX
-from pymc.step_methods.state import (
+from pymc.step_methods.legacy.state import (
     DataClassState,
     RandomGeneratorState,
     WithSamplingState,

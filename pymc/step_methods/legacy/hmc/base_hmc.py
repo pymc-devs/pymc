@@ -26,17 +26,17 @@ from pymc.blocking import DictToArrayBijection, PointType, RaveledVars, StatsTyp
 from pymc.exceptions import SamplingError
 from pymc.model import Point, modelcontext
 from pymc.stats.convergence import SamplerWarning, WarningType
-from pymc.step_methods.arraystep import GradientSharedStep
-from pymc.step_methods.compound import StepMethodState
-from pymc.step_methods.hmc import integration
-from pymc.step_methods.hmc.integration import IntegrationError, State
-from pymc.step_methods.hmc.quadpotential import (
+from pymc.step_methods.legacy.arraystep import GradientSharedStep
+from pymc.step_methods.legacy.compound import StepMethodState
+from pymc.step_methods.legacy.hmc import integration
+from pymc.step_methods.legacy.hmc.integration import IntegrationError, State
+from pymc.step_methods.legacy.hmc.quadpotential import (
     PotentialState,
     QuadPotentialDiagAdapt,
     quad_potential,
 )
-from pymc.step_methods.state import dataclass_state
-from pymc.step_methods.step_sizes import DualAverageAdaptation, StepSizeState
+from pymc.step_methods.legacy.state import dataclass_state
+from pymc.step_methods.legacy.step_sizes import DualAverageAdaptation, StepSizeState
 from pymc.tuning import guess_scaling
 from pymc.util import RandomGenerator, get_value_vars_from_user_vars
 

@@ -19,7 +19,7 @@ import numpy as np
 from pytensor.utils import lazy_scipy_module
 
 from pymc.blocking import DictToArrayBijection, RaveledVars
-from pymc.step_methods.hmc.quadpotential import QuadPotential
+from pymc.step_methods.legacy.hmc.quadpotential import QuadPotential
 
 linalg = lazy_scipy_module("linalg")
 

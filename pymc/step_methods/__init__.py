@@ -14,9 +14,9 @@
 
 """Step methods."""
 
-from pymc.step_methods.compound import BlockedStep, CompoundStep
-from pymc.step_methods.hmc import NUTS, HamiltonianMC
-from pymc.step_methods.metropolis import (
+from pymc.step_methods.legacy.compound import BlockedStep, CompoundStep
+from pymc.step_methods.legacy.hmc import NUTS, HamiltonianMC
+from pymc.step_methods.legacy.metropolis import (
     BinaryGibbsMetropolis,
     BinaryMetropolis,
     CategoricalGibbsMetropolis,
@@ -30,7 +30,7 @@ from pymc.step_methods.metropolis import (
     PoissonProposal,
     UniformProposal,
 )
-from pymc.step_methods.slicer import Slice
+from pymc.step_methods.legacy.slicer import Slice
 
 # Other step methods can be added by appending to this list
 STEP_METHODS: list[type[BlockedStep]] = [

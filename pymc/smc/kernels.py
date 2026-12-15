@@ -38,7 +38,7 @@ from pymc.pytensorf import (
     make_shared_replacements,
 )
 from pymc.sampling.forward import draw
-from pymc.step_methods.metropolis import MultivariateNormalProposal
+from pymc.step_methods.legacy.metropolis import MultivariateNormalProposal
 from pymc.vartypes import discrete_types
 
 special = lazy_scipy_module("special")

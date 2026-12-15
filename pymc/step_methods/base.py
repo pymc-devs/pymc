@@ -38,7 +38,7 @@ import numpy.typing as npt
 from pymc.blocking import RaveledVars
 from pymc.bundles.base import BundleT, ModelSpace
 from pymc.initial_point.base import InitResult, InitStrategy
-from pymc.step_methods.compound import Competence
+from pymc.step_methods.legacy.compound import Competence
 from pymc.step_methods.params import Param, Signal
 from pymc.tuning.adaptation import Adapter, OnBlock
 

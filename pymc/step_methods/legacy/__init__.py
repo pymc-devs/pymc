@@ -12,7 +12,9 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
-"""Hamiltonian Monte Carlo."""
+"""Today's step methods, kept here while the v7 steps are written.
 
-from pymc.step_methods.hmc.hmc import HamiltonianMC
-from pymc.step_methods.hmc.nuts import NUTS
+They are also importable under their old module paths, such as
+``pymc.step_methods.metropolis``, which are the very same module objects (see
+:mod:`pymc.step_methods`). The v7 steps live in :mod:`pymc.step_methods.v7`.
+"""

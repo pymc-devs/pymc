@@ -75,9 +75,9 @@ from pymc.stats.convergence import (
     run_convergence_checks,
 )
 from pymc.step_methods import NUTS, STEP_METHODS, CompoundStep
-from pymc.step_methods.arraystep import BlockedStep, PopulationArrayStepShared
-from pymc.step_methods.compound import flatten_steps
-from pymc.step_methods.hmc import quadpotential
+from pymc.step_methods.legacy.arraystep import BlockedStep, PopulationArrayStepShared
+from pymc.step_methods.legacy.compound import flatten_steps
+from pymc.step_methods.legacy.hmc import quadpotential
 from pymc.tuning.starting import _find_MAP_point
 from pymc.util import (
     RandomSeed,

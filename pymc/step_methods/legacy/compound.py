@@ -32,7 +32,7 @@ from pytensor.graph.basic import Variable
 
 from pymc.blocking import PointType, StatDtype, StatsDict, StatShape, StatsType
 from pymc.model import modelcontext
-from pymc.step_methods.state import (
+from pymc.step_methods.legacy.state import (
     DataClassState,
     RandomGeneratorState,
     WithSamplingState,
