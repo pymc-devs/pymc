@@ -1082,6 +1082,100 @@ class TestLKJCholeskyCov:
         assert draw_x2.shape == (10, 3, 6)
         assert draw_x3.shape == (3, 10, 3, 6)
 
+    @pytest.mark.parametrize("prior", ["scalar", "mixture", "joint"])
+    def test_batch_logp(self, prior):
+        # Mix two singleton axes. Each (2, 1, 3) prior uses the (1, 4, 6)
+        # observation tensor at its own parameter value.
+        loc = pt.tensor("loc", shape=(None, 1, 3), dtype=pytensor.config.floatX)
+        value = pt.tensor("value", shape=(1, None, 6), dtype=pytensor.config.floatX)
+        eta = pt.scalar("eta")
+
+        def make_prior(mu):
+            if prior == "mixture":
+                return pm.Mixture.dist(
+                    w=floatX([0.3, 0.7]),
+                    comp_dists=[pm.Exponential.dist(pt.exp(mu)), pm.Exponential.dist(pt.exp(-mu))],
+                )
+            if prior == "joint":
+                return pm.CustomDist.dist(
+                    mu,
+                    dist=lambda mu, size: pt.exp(
+                        pm.MvNormal.dist(mu=mu, cov=floatX(np.eye(3) + 0.25), size=size)
+                    ),
+                    signature="(n)->(n)",
+                )
+            return pm.LogNormal.dist(mu=mu)
+
+        def distrib(sd):
+            return pm.LKJCholeskyCov.dist(n=3, eta=eta, sd_dist=sd, compute_corr=False)
+
+        batched = pm.logp(distrib(make_prior(loc)), value)
+        # Compare with separately constructed scalar events, not a reshape of
+        # the batched logp. Reducing the wrong prior axes corrupts this result.
+        scalar_loop = pt.stack(
+            [
+                pt.stack([pm.logp(distrib(make_prior(loc[i, 0])), value[0, j]) for j in range(4)])
+                for i in range(2)
+            ]
+        )
+        inputs = [value, loc, eta]
+        fn = compile(inputs, [batched, *pt.grad(batched.sum(), inputs)])
+        ref = compile(inputs, [scalar_loop, *pt.grad(scalar_loop.sum(), inputs)])
+        rng = np.random.default_rng(713)
+        packed = floatX(rng.normal(scale=0.2, size=(1, 4, 6)))
+        packed[..., [0, 2, 5]] = floatX(rng.uniform(0.7, 1.5, size=(1, 4, 3)))
+        mu = floatX(rng.normal(size=(2, 1, 3)))
+        out = fn(packed, mu, floatX(1.2))
+        expected = ref(packed, mu, floatX(1.2))
+        assert out[0].shape == (2, 4)
+        tolerance = select_by_precision(float64=1e-7, float32=1e-4)
+        for result, target in zip(out, expected, strict=True):
+            npt.assert_allclose(result, target, atol=tolerance, rtol=tolerance)
+
+    def test_batch_logp_invalid_event_isolation(self):
+        rv = pm.LKJCholeskyCov.dist(n=3, eta=1, sd_dist=pm.Exponential.dist(1), compute_corr=False)
+        value = pt.tensor3("value")
+        fn = compile([value], pm.logp(rv, value))
+        values = np.broadcast_to(floatX([1, 0, 1, 0, 0, 1]), (2, 3, 6)).copy()
+        values[0, 0, 0] = -1
+        values[0, 1, 2] = 0
+        values[1, 0, 1] = np.nan
+        values[1, 1, 1] = np.inf
+        result = fn(values)
+        assert np.isneginf(result[:, :2]).all()
+        npt.assert_allclose(result[:, 2], pm.logp(rv, values[0, 2]).eval())
+        with pytest.raises((ValueError, AssertionError)):
+            fn(values[..., :-1])
+
+    def test_batch_logp_model_transform(self):
+        with pm.Model() as model:
+            eta = pm.Exponential("eta", 1)
+            rate = pm.Exponential("rate", 1, size=(2, 3, 3))
+            packed = pm.LKJCholeskyCov(
+                "packed", n=3, eta=eta, sd_dist=pm.Exponential.dist(rate), compute_corr=False
+            )
+        point = model.initial_point()
+        value_name = model.rvs_to_values[packed].name
+        point[value_name][..., [0, 2, 5]] = floatX(np.log([0.8, 1.1, 1.4]))
+        point[value_name][..., [1, 3, 4]] = floatX([0.1, -0.2, 0.3])
+        raw = model.compile_logp(vars=[packed], jacobian=False, sum=False)(point)[0]
+        transformed = model.compile_logp(vars=[packed], sum=False)(point)[0]
+        assert raw.shape == (2, 3)
+        npt.assert_allclose(transformed - raw, point[value_name][..., [0, 2, 5]].sum(axis=-1))
+        assert np.isfinite(model.compile_dlogp()(point)).all()
+
+    def test_batch_logp_change_size(self):
+        dist = pm.LKJCholeskyCov.dist(
+            n=3, eta=1, sd_dist=pm.Exponential.dist(1), compute_corr=False
+        )
+        resized = change_dist_size(dist, new_size=(3, 2))
+        expanded = change_dist_size(resized, new_size=(2,), expand=True)
+        values = pm.draw(expanded, random_seed=211)
+        result = pm.logp(expanded, values).eval()
+        assert values.shape == (2, 3, 2, 6)
+        assert result.shape == values.shape[:-1]
+        assert np.isfinite(result).all()
+
 
 # Used for MvStudentT support_point test
 rand1d = np.random.rand(2)

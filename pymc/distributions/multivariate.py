@@ -80,7 +80,7 @@ from pymc.logprob.rewriting import (
     specialization_ir_rewrites_db,
 )
 from pymc.math import kron_diag, kron_dot
-from pymc.pytensorf import normalize_rng_param
+from pymc.pytensorf import get_symbolic_rv_shapes, normalize_rng_param
 from pymc.util import check_dist_not_registered
 
 sparse = lazy_scipy_module("sparse")
@@ -1253,32 +1253,61 @@ def _LKJCholeksyCovRV_default_transform(op, rv):
 @_logprob.register(_LKJCholeskyCovRV)
 def _LKJCholeksyCovRV_logp(op, values, rng, n, eta, sd_dist, **kwargs):
     (value,) = values
+    if value.ndim < 1:
+        raise ValueError("Expected a packed lower triangle on the final axis")
+    value = pt.specify_shape(value, (*value.type.shape[:-1], n * (n + 1) // 2))
 
-    if value.ndim > 1:
-        raise ValueError("_LKJCholeskyCov logp is only implemented for vector values (ndim=1)")
-
+    row, col = pt.tril_indices(n)
     diag_idxs = pt.cumsum(pt.arange(1, n + 1)) - 1
-    cumsum = pt.cumsum(value**2)
-    variance = pt.zeros(pt.atleast_1d(n))
-    variance = pt.inc_subtensor(variance[0], value[0] ** 2)
-    variance = pt.inc_subtensor(variance[1:], cumsum[diag_idxs[1:]] - cumsum[diag_idxs[:-1]])
-    sd_vals = pt.sqrt(variance)
+    diag = value[..., diag_idxs]
+    valid = pt.all(diag > 0, axis=-1) & pt.all(pt.isfinite(value), axis=-1)
+    chol = pt.zeros((*value.shape[:-1], n, n), dtype=value.dtype)
+    chol = pt.set_subtensor(chol[..., row, col], value)
+    # Evaluate the Cholesky algebra on a safe factor before masking invalid values.
+    chol = pt.switch(valid[..., None, None], chol, pt.eye(n, dtype=value.dtype))
+    # Independent row norms avoid subtracting nearly equal squared prefix sums.
+    scale = pt.max(pt.abs(chol), axis=-1)
+    sd_vals = scale * pt.sqrt(pt.sum(pt.square(chol / scale[..., None]), axis=-1))
 
-    logp_sd = pm.logp(sd_dist, sd_vals).sum()
-    corr_diag = value[diag_idxs] / sd_vals
+    # A scalar-support prior contributes one logp per row. A vector-support
+    # prior has already reduced its event axis and contributes one per matrix.
+    scalar_prior = sd_dist.owner.op.ndim_supp == 0
+    if sd_dist.ndim > 1 or not scalar_prior:
+        (sd_shape,) = get_symbolic_rv_shapes([sd_dist])
+        if not scalar_prior:
+            sd_vals = pt.specify_shape(sd_vals, (*sd_vals.type.shape[:-1], sd_shape[-1]))
+        if sd_dist.ndim > 1 and value.ndim > 1:
+            prior_batch = tuple(
+                1 if broadcast else dim
+                for broadcast, dim in zip(
+                    sd_dist.type.broadcastable[:-1], sd_shape[:-1], strict=True
+                )
+            )
+            obs_batch = tuple(
+                1 if broadcast else dim
+                for broadcast, dim in zip(
+                    value.type.broadcastable[:-1], value.shape[:-1], strict=True
+                )
+            )
+            # The scale distribution's logp can enforce its specified size.
+            # Reconcile explicit singleton sizes before evaluating that logp.
+            # Some SymbolicRandomVariables do not retain the static singleton
+            # from their size parameter in the output type.
+            batch = pt.broadcast_shape(
+                prior_batch, obs_batch, arrays_are_shapes=True, allow_runtime_broadcast=True
+            )
+            sd_dist = change_dist_size(sd_dist, (*batch, n) if scalar_prior else batch)
+    logp_sd = pm.logp(sd_dist, sd_vals)
+    if scalar_prior:
+        logp_sd = pt.sum(logp_sd, axis=-1)
 
-    logp_lkj = (2 * eta - 3 + n - pt.arange(n)) * pt.log(corr_diag)
-    logp_lkj = pt.sum(logp_lkj)
-
-    # Compute the log det jacobian of the second transformation
-    # described in the docstring.
     idx = pt.arange(n)
-    det_invjac = pt.log(corr_diag) - idx * pt.log(sd_vals)
-    det_invjac = det_invjac.sum()
-
-    norm = _lkj_normalizing_constant(eta, n)
-
-    return norm + logp_lkj + logp_sd + det_invjac
+    log_sd = pt.log(sd_vals)
+    log_corr_diag = pt.log(chol[..., idx, idx]) - log_sd
+    # Combine the correlation-factor density with the row-scale Jacobian.
+    logp_lkj = ((2 * eta - 2 + n - idx) * log_corr_diag - idx * log_sd).sum(axis=-1)
+    logp = _lkj_normalizing_constant(eta, n) + logp_lkj + logp_sd
+    return pt.switch(valid, logp, -np.inf)
 
 
 class LKJCholeskyCov:
@@ -1307,6 +1336,8 @@ class LKJCholeskyCov:
         .. warning:: sd_dist will be cloned, rendering it independent of the one passed as input.
 
     compute_corr : bool, default=True
+        For batched packed factors, set this to False. The log-probability sums over
+        each packed factor's event dimensions while preserving its batch dimensions.
         If `True`, returns three values: the Cholesky decomposition, the correlations
         and the standard deviations of the covariance matrix. Otherwise, only returns
         the packed Cholesky decomposition. Defaults to `True`.
