@@ -1178,7 +1178,7 @@ def sample(
                     _log.debug("Pickling error:", exc_info=True)
                 parallel = False
             except AttributeError as e:
-                if not str(e).startswith("AttributeError: Can't pickle"):
+                if not str(e).startswith("Can't pickle"):
                     raise
                 if not quiet:
                     _log.warning("Could not pickle model, sampling singlethreaded.")
