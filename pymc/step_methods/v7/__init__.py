@@ -14,6 +14,7 @@
 
 """Step methods written against the v7 step contract (:mod:`pymc.step_methods.base`)."""
 
+from pymc.step_methods.v7.legacy_interface import LegacyStep
 from pymc.step_methods.v7.metropolis import Metropolis
 
-__all__ = ["Metropolis"]
+__all__ = ["LegacyStep", "Metropolis"]

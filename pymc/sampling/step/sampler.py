@@ -26,7 +26,7 @@ import functools
 
 from collections.abc import Mapping
 from dataclasses import KW_ONLY, dataclass, field
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self
 
 from pymc.sampling.base import Sampler, SampleRequest
 from pymc.sampling.checkpoint import Encoded
@@ -206,8 +206,14 @@ class StepSampler(Sampler[StepRunSpec, ControlPoint]):
         return self if runner is self.runner else dataclasses.replace(self, runner=runner)
 
     def default_step(self, model: Model) -> Step:
-        """The step when none was given."""
-        raise NotImplementedError("Pass step=; the default step comes with LegacyStep")
+        """The step when none was given.
+
+        Until the new steps replace the legacy ones, these are the legacy steps that
+        ``pymc.sample`` assigns, run through ``LegacyStep``.
+        """
+        from pymc.step_methods.v7.legacy_interface import LegacyStep
+
+        return LegacyStep.assign(model)
 
     def check_step(self, step: Step) -> None:
         """Raise for a step this sampler can't run; it runs every step."""
@@ -216,11 +222,14 @@ class StepSampler(Sampler[StepRunSpec, ControlPoint]):
         """Validate everything before compiling, then compile, initialize and build the states."""
         from pymc.initial_point.root import with_root
         from pymc.sampling.prepare import prepare
+        from pymc.step_methods.v7.legacy_interface import LegacyStep
         from pymc.tuning.schedule import default_schedule, resolve_blocks
         from pymc.tuning.validation import check_schedule, reject_schedule_conflicts
 
         step = self.step if self.step is not None else self.default_step(model)
         self.check_step(step)
+        if isinstance(step, LegacyStep):
+            step.check_request(request)
         _check_coverage(model, step)
         assert request.chains is not None  # set before setup
         init = with_root(
@@ -243,8 +252,12 @@ class StepSampler(Sampler[StepRunSpec, ControlPoint]):
             requirements=step.requirements,
             init=init,
         )
-        bundle = prepared.bundle
+        bundle: Any = prepared.bundle  # the step's Bundle
         init_result = prepared.init_result
+        if isinstance(step, LegacyStep):  # it builds its legacy object from the starting points
+            step = step.bind(
+                resolved, bundle, init_result, prepared.seeds, compile_kwargs=request.compile_kwargs
+            )
         states = {
             chain: step.State.new(
                 init_result.positions[chain],
