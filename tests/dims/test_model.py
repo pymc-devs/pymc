@@ -46,6 +46,27 @@ def test_data():
     np.testing.assert_allclose(pm.draw(x_data), x_np * 2)
 
 
+@pytest.mark.parametrize("as_dataarray", [False, True])
+def test_data_converts_dtype_like_pm_data(as_dataarray):
+    value = np.array([1, 2, 3])
+    if as_dataarray:
+        value = DataArray(value, dims=("a",))
+    with pm.Model(coords={"a": range(3)}):
+        x_data = pmd.Data("x", value, dims=None if as_dataarray else "a")
+        y_data = pm.Data("y", np.array([1, 2, 3]))
+    assert x_data.type.dtype == y_data.type.dtype
+
+
+@pytest.mark.parametrize("as_dataarray", [False, True])
+def test_data_refuses_nan(as_dataarray):
+    value = np.array([1.0, np.nan, 3.0])
+    if as_dataarray:
+        value = DataArray(value, dims=("a",))
+    with pm.Model(coords={"a": range(3)}):
+        with pytest.raises(NotImplementedError, match="`nan` entries are not supported"):
+            pmd.Data("x", value, dims=None if as_dataarray else "a")
+
+
 def test_simple_model():
     coords = {"a": range(3), "b": range(5)}
 

@@ -13,10 +13,13 @@
 #   limitations under the License.
 from collections.abc import Callable
 
+import xarray as xr
+
 from pytensor.tensor import TensorVariable
 from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.type import XTensorSharedVariable, XTensorVariable, xtensor_shared
 
+from pymc.data import convert_data_container_value
 from pymc.distributions.shape_utils import (
     Dims,
     DimsWithEllipsis,
@@ -40,6 +43,10 @@ def Data(
     if not isinstance(model, Model):
         raise TypeError(f"Cannot add new data to an immutable {type(model).__name__}.")
     dims = convert_dims(dims)  # type: ignore[assignment]
+    if isinstance(value, xr.DataArray):
+        value = value.copy(data=convert_data_container_value(value.values))
+    else:
+        value = convert_data_container_value(value)
     value = xtensor_shared(value, dims=dims, **kwargs, name=name)
     model.register_data_var(value, dims=value.dims)
     return value

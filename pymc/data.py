@@ -219,6 +219,28 @@ def determine_coords(
     return coords, new_dims
 
 
+def convert_data_container_value(value):
+    """Convert the value of a data container to an array with a PyMC dtype.
+
+    Shared by :func:`pymc.Data` and :func:`pymc.dims.Data`. Raises for generators,
+    and for masked arrays or arrays with ``nan`` entries.
+    """
+    if isinstance(value, list):
+        value = np.array(value)
+    if isgenerator(value):
+        raise NotImplementedError(
+            "Generator type data is no longer supported with pm.Data.",
+            # It messes up InferenceData and can't be the input to a SharedVariable.
+        )
+    arr = convert_data(value)
+    if isinstance(arr, np.ma.MaskedArray):
+        raise NotImplementedError(
+            "Masked arrays or arrays with `nan` entries are not supported. "
+            "Pass them directly to `observed` if you want to trigger auto-imputation"
+        )
+    return arr
+
+
 def Data(
     name: str,
     value,
@@ -308,9 +330,6 @@ def Data(
     if coords is None:
         coords = {}
 
-    if isinstance(value, list):
-        value = np.array(value)
-
     # Add data container to the named variables of the model.
     try:
         model = modelcontext(model)
@@ -323,21 +342,7 @@ def Data(
         raise TypeError(f"Cannot add new data to an immutable {type(model).__name__}.")
     name = model.name_for(name)
 
-    # Transform `value` it to something digestible for PyTensor.
-    if isgenerator(value):
-        raise NotImplementedError(
-            "Generator type data is no longer supported with pm.Data.",
-            # It messes up InferenceData and can't be the input to a SharedVariable.
-        )
-    else:
-        arr = convert_data(value)
-
-    if isinstance(arr, np.ma.MaskedArray):
-        raise NotImplementedError(
-            "Masked arrays or arrays with `nan` entries are not supported. "
-            "Pass them directly to `observed` if you want to trigger auto-imputation"
-        )
-
+    arr = convert_data_container_value(value)
     x = pytensor.shared(arr, name, **kwargs)
 
     if isinstance(dims, str):
