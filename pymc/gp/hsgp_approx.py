@@ -323,13 +323,6 @@ class HSGP(Base):
         The proportion extension factor.  Used to construct L from X.  Defined as `S = max|X|` such
         that `X` is in `[-S, S]`.  `L` is calculated as `c * S`.  One of `c` or `L` must be
         provided.  Further information can be found in Ruitort-Mayol et al.
-    drop_first: bool
-        Default `False`. Sometimes the first basis vector is quite "flat" and very similar to
-        the intercept term.  When there is an intercept in the model, ignoring the first basis
-        vector may improve sampling. With ``boundary="neumann"`` the first basis vector is
-        exactly constant (its prior variance is the spectral density at zero frequency divided
-        by the volume of the box); with the mixed conditions it is not constant. This argument
-        will be deprecated in future versions.
     parametrization: str
         Whether to use the `centered` or `noncentered` parametrization when multiplying the
         basis by the coefficients.
@@ -364,8 +357,8 @@ class HSGP(Base):
         ``"neumann"`` evaluates the spectral density at frequency zero. For ``RatQuad`` this is
         finite only for ``alpha > input_dim / 2`` and becomes very large as ``alpha`` approaches
         that value; at or below it the constant basis vector gets a ``nan`` or ``inf``
-        coefficient (also mid-chain, if ``alpha`` is a free parameter). Use ``drop_first=True``
-        or another boundary condition in that case.
+        coefficient (also mid-chain, if ``alpha`` is a free parameter). Use another
+        boundary condition in that case.
     cov_func: Covariance function, must be an instance of `Stationary` and implement a
         `power_spectral_density` method.
     mean_func: None, instance of Mean
@@ -444,7 +437,6 @@ class HSGP(Base):
         m: Sequence[int],
         L: Sequence[float] | None = None,
         c: numbers.Real | None = None,
-        drop_first: bool = False,
         parametrization: str | None = "noncentered",
         *,
         boundary: BoundaryLike = "dirichlet",
@@ -480,14 +472,6 @@ class HSGP(Base):
 
         self._boundary = _boundary_per_dim(boundary, cov_func.n_dims)
 
-        if drop_first:
-            warnings.warn(
-                "The drop_first argument will be deprecated in future versions."
-                " See https://github.com/pymc-devs/pymc/pull/6877",
-                DeprecationWarning,
-            )
-
-        self._drop_first = drop_first
         self._m = m
         self._m_star = self.n_basis_vectors = int(np.prod(self._m))
         self._L: pt.TensorVariable | None = None
@@ -611,8 +595,7 @@ class HSGP(Base):
         omega = pt.sqrt(eigvals)
         psd = self.cov_func.power_spectral_density(omega)
 
-        i = int(self._drop_first is True)
-        return phi[:, i:], pt.sqrt(psd[i:])
+        return phi, pt.sqrt(psd)
 
     def prior(
         self,
@@ -646,7 +629,7 @@ class HSGP(Base):
         if self._parametrization == "noncentered":
             self._beta = pm.Normal(
                 f"{name}_hsgp_coeffs",
-                size=self.n_basis_vectors - int(self._drop_first),
+                size=self.n_basis_vectors,
                 dims=hsgp_coeffs_dims,
             )
             f = self.mean_func(X) + phi @ (self._beta * self._sqrt_psd)
@@ -655,7 +638,7 @@ class HSGP(Base):
             self._beta = pm.Normal(
                 f"{name}_hsgp_coeffs",
                 sigma=sqrt_psd,
-                size=self.n_basis_vectors - int(self._drop_first),
+                size=self.n_basis_vectors,
                 dims=hsgp_coeffs_dims,
             )
             f = self.mean_func(X) + phi @ self._beta
@@ -679,13 +662,12 @@ class HSGP(Base):
 
         eigvals = calc_eigenvalues(self.L, self._m, boundary=self._boundary)
         phi = calc_eigenvectors(Xnew - X_center, self.L, eigvals, self._m, boundary=self._boundary)
-        i = int(self._drop_first is True)
 
         if self._parametrization == "noncentered":
-            return self.mean_func(Xnew) + phi[:, i:] @ (beta * sqrt_psd)
+            return self.mean_func(Xnew) + phi @ (beta * sqrt_psd)
 
         elif self._parametrization == "centered":
-            return self.mean_func(Xnew) + phi[:, i:] @ beta
+            return self.mean_func(Xnew) + phi @ beta
 
     def conditional(self, name: str, Xnew: TensorLike, dims: str | None = None):  # type: ignore[override]
         R"""

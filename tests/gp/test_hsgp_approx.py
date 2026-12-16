@@ -188,22 +188,6 @@ class TestHSGP(_BaseFixtures):
         cov_func = pm.gp.cov.ExpQuad(2, ls=[1, 2])
         pm.gp.HSGP(m=[50, 50], L=[12, 12], cov_func=cov_func)
 
-    @pytest.mark.parametrize("cov_func", [pm.gp.cov.ExpQuad(1, ls=1)])
-    @pytest.mark.parametrize("drop_first", [True, False])
-    def test_parametrization_drop_first(self, model, cov_func, X1, drop_first):
-        n_basis = 100
-        with model:
-            gp = pm.gp.HSGP(m=[n_basis], c=4.0, cov_func=cov_func, drop_first=drop_first)
-            gp.prior("f1", X1)
-
-            n_coeffs = model.f1_hsgp_coeffs.type.shape[0]
-            if drop_first:
-                assert n_coeffs == n_basis - 1, (
-                    f"one basis vector should have been dropped, {n_coeffs}"
-                )
-            else:
-                assert n_coeffs == n_basis, "one was dropped when it shouldn't have been"
-
     @pytest.mark.parametrize("boundary", ["robin", ("neumann", "robin")], ids=str)
     def test_boundary_validation(self, boundary):
         cov_func = pm.gp.cov.ExpQuad(1, ls=1)
@@ -288,22 +272,6 @@ class TestHSGP(_BaseFixtures):
         np.testing.assert_allclose(var[0], var_left, atol=1e-6)
         np.testing.assert_allclose(var[-1], var_right, atol=1e-6)
         np.testing.assert_allclose(var[5], 1.0, atol=1e-6)  # centre: unaffected
-
-    def test_neumann_drop_first_removes_constant(self, X1):
-        cov_func = pm.gp.cov.ExpQuad(1, ls=1)
-        with pm.Model():
-            phi_full, _ = pm.gp.HSGP(
-                m=[10], c=2.0, boundary="neumann", cov_func=cov_func
-            ).prior_linearized(X1)
-            with pytest.warns(DeprecationWarning):
-                gp = pm.gp.HSGP(
-                    m=[10], c=2.0, boundary="neumann", drop_first=True, cov_func=cov_func
-                )
-            phi_drop, _ = gp.prior_linearized(X1)
-        phi_full, phi_drop = phi_full.eval(), phi_drop.eval()
-        assert np.ptp(phi_full[:, 0]) == 0.0  # first Neumann column is constant
-        assert phi_drop.shape == (X1.shape[0], 9)
-        np.testing.assert_allclose(phi_drop, phi_full[:, 1:])
 
     @pytest.mark.parametrize("boundary", BOUNDARIES)
     @pytest.mark.parametrize("parametrization", ["centered", "noncentered"])
