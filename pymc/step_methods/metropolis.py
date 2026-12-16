@@ -24,6 +24,8 @@ from pytensor.graph.basic import Variable
 from pytensor.graph.fg import MissingInputError
 from pytensor.tensor.random.basic import BernoulliRV, CategoricalRV
 from pytensor.utils import lazy_scipy_module
+from pytensor.xtensor.shape import Transpose
+from pytensor.xtensor.vectorization import XRV
 from rich.progress import TextColumn
 from rich.table import Column
 
@@ -140,6 +142,21 @@ class MetropolisState(StepMethodState):
     mode: Any = field(metadata={"frozen": True})
 
 
+def _ndim_supp(rv: Variable) -> int:
+    """The number of support dimensions of a model variable's distribution.
+
+    A ``pymc.dims`` variable is an ``XRV``, transposed when its core dims aren't the last ones,
+    and its ``core_dims`` name the support dimensions instead of counting them. Ops that say
+    neither are taken as multivariate.
+    """
+    node = rv.owner
+    if isinstance(node.op, Transpose):
+        node = node.inputs[0].owner
+    if isinstance(node.op, XRV):
+        return len(node.op.core_dims[1])
+    return getattr(node.op, "ndim_supp", 1)
+
+
 class Metropolis(ArrayStepShared):
     """Metropolis-Hastings sampling step."""
 
@@ -238,11 +255,7 @@ class Metropolis(ArrayStepShared):
         is_scalar = len(initial_values_shape) == 1 and initial_values_shape[0] == ()
         self.elemwise_update = not (
             is_scalar
-            or (
-                self.any_discrete
-                and max(getattr(model.values_to_rvs[var].owner.op, "ndim_supp", 1) for var in vars)
-                > 0
-            )
+            or (self.any_discrete and max(_ndim_supp(model.values_to_rvs[var]) for var in vars) > 0)
         )
         if self.elemwise_update:
             dims = int(sum(np.prod(ivs) for ivs in initial_values_shape))
