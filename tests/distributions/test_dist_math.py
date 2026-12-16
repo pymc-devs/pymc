@@ -179,6 +179,41 @@ def test_normal_lcdf_lccdf(lower):
     )
 
 
+@pytest.mark.parametrize("lower", [True, False])
+def test_normal_lcdf_lccdf_nonfinite_grad(lower):
+    mu, sigma, x = pt.dscalars("mu", "sigma", "x")
+    y = normal_lcdf(mu, sigma, x) if lower else normal_lccdf(mu, sigma, x)
+    fn = function([mu, sigma, x], [y, *pt.grad(y, [mu, sigma, x])])
+
+    # +inf for lcdf (and -inf for lccdf) has value 0; the opposite inf has value -inf.
+    val_pos, dmu_pos, dsig_pos, dx_pos = fn(0.0, 1.0, np.inf)
+    val_neg, dmu_neg, dsig_neg, dx_neg = fn(0.0, 1.0, -np.inf)
+    if lower:
+        assert val_pos == 0.0
+        assert val_neg == -np.inf
+    else:
+        assert val_pos == -np.inf
+        assert val_neg == 0.0
+    np.testing.assert_array_equal([dmu_pos, dsig_pos, dx_pos], [0.0, 0.0, 0.0])
+    np.testing.assert_array_equal([dmu_neg, dsig_neg, dx_neg], [0.0, 0.0, 0.0])
+
+    # NaN inputs must still propagate NaN to both value and gradients.
+    val_nan, dmu_nan, dsig_nan, dx_nan = fn(0.0, 1.0, np.nan)
+    assert np.all(np.isnan([val_nan, dmu_nan, dsig_nan, dx_nan]))
+
+    # Finite inputs remain unaffected.
+    val_fin, dmu_fin, dsig_fin, dx_fin = fn(0.0, 1.0, 1.0)
+    s = 1 if lower else -1
+    expected = scipy.special.log_ndtr(s * 1.0)
+    expected_dx = s * np.exp(-0.5 - np.log(2 * np.pi) / 2 - expected)
+    np.testing.assert_allclose(val_fin, expected, rtol=1e-13)
+    np.testing.assert_allclose(
+        [dmu_fin, dsig_fin, dx_fin],
+        [-expected_dx, -expected_dx, expected_dx],
+        rtol=1e-12,
+    )
+
+
 def test_multinomial_check_parameters():
     x = np.array([1, 5])
     n = x.sum()

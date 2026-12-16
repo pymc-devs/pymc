@@ -155,12 +155,16 @@ def _std_normal_lccdf(z):
     # Switch evaluates both branches, so both come from one erfcx:
     # erfc(|z| / sqrt(2)) = exp(-z**2 / 2) * erfcx(|z| / sqrt(2)).
     # |z| as a switch, since abs has gradient 0 at z = 0.
-    u = pt.erfcx(pt.switch(pt.lt(z, 0.0), -z, z) / math.sqrt(2))
-    return pt.switch(
-        pt.lt(z, 0.0),
-        pt.log1p(-pt.exp(-pt.sqr(z) / 2.0) * u / 2.0),
-        pt.log(u) - pt.sqr(z) / 2.0 - math.log(2),
+    is_neg_inf = pt.eq(z, -np.inf)
+    is_pos_inf = pt.eq(z, np.inf)
+    z_safe = pt.switch(pt.or_(is_neg_inf, is_pos_inf), 0.0, z)
+    u = pt.erfcx(pt.switch(pt.lt(z_safe, 0.0), -z_safe, z_safe) / math.sqrt(2))
+    lccdf = pt.switch(
+        pt.lt(z_safe, 0.0),
+        pt.log1p(-pt.exp(-pt.sqr(z_safe) / 2.0) * u / 2.0),
+        pt.log(u) - pt.sqr(z_safe) / 2.0 - math.log(2),
     )
+    return pt.switch(is_neg_inf, 0.0, pt.switch(is_pos_inf, -np.inf, lccdf))
 
 
 def log_diff_normal_cdf(mu, sigma, x, y):

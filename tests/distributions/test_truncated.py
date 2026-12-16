@@ -683,3 +683,26 @@ def test_truncated_symbolic_rv(dist_fn):
     trunc_dist = Truncated.dist(dist, lower=1, upper=3)
     assert 1 <= draw(trunc_dist) <= 3
     assert (logp(trunc_dist, 2.5) > logp(dist, 2.5)).eval()
+
+
+def test_truncated_normal_partly_infinite_bounds_grad():
+    # Regression test for https://github.com/pymc-devs/pymc/issues/8681
+    with Model() as m:
+        mu = Normal("mu", 0, 1)
+        sigma = HalfNormal("sigma", 1)
+        TruncatedNormal(
+            "y", mu=mu, sigma=sigma, lower=-np.inf, upper=[1.0, np.inf], observed=[0.2, 0.5]
+        )
+
+    with Model() as m_ref:
+        mu = Normal("mu", 0, 1)
+        sigma = HalfNormal("sigma", 1)
+        TruncatedNormal("y1", mu=mu, sigma=sigma, upper=1.0, observed=0.2)
+        Normal("y2", mu=mu, sigma=sigma, observed=0.5)
+
+    pt_dict = {"mu": 0.3, "sigma_log__": -0.2}
+    np.testing.assert_allclose(m.compile_logp()(pt_dict), m_ref.compile_logp()(pt_dict))
+
+    dlogp = m.compile_dlogp()(pt_dict)
+    assert np.all(np.isfinite(dlogp))
+    np.testing.assert_allclose(dlogp, m_ref.compile_dlogp()(pt_dict))
