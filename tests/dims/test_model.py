@@ -102,6 +102,36 @@ def test_simple_model():
         pm.sample_posterior_predictive(idata, progressbar=False)
 
 
+def test_steps_with_shared_inputs():
+    # Slice and Metropolis hold the variables they don't sample in shared variables, which must
+    # keep the dims of the variables they stand in for; a discrete one updates elementwise
+    coords = {"a": range(3)}
+    y = np.array([1.0, 4.0, 2.0])
+    with pm.Model(coords=coords) as model:
+        mu = pm.HalfNormal("mu")
+        pm.Normal("y", pm.Poisson("n", mu, dims="a"), observed=y, dims="a")
+    with pm.Model(coords=coords) as xmodel:
+        mu = pmd.HalfNormal("mu")
+        pmd.Normal("y", pmd.Poisson("n", mu, dims="a"), observed=DataArray(y, dims="a"), dims="a")
+
+    posteriors = []
+    for m in (model, xmodel):
+        with m:
+            step = [pm.Slice([m["mu"]]), pm.Metropolis([m["n"]])]
+            idata = pm.sample(
+                tune=50,
+                draws=50,
+                chains=1,
+                step=step,
+                random_seed=1,
+                compute_convergence_checks=False,
+                progressbar=False,
+            )
+        posteriors.append(idata.posterior)
+    for name in ("mu", "n"):
+        np.testing.assert_allclose(posteriors[1][name], posteriors[0][name])
+
+
 def test_complex_model():
     N = 100
     rng = np.random.default_rng(4)
