@@ -25,6 +25,7 @@ from pytensor.tensor.variable import TensorConstant
 
 import pymc as pm
 
+from pymc.distributions.distribution import SymbolicRandomVariable
 from pymc.exceptions import ImputationWarning
 from pymc.model_graph import (
     DimInfo,
@@ -35,6 +36,7 @@ from pymc.model_graph import (
     model_to_graphviz,
     model_to_mermaid,
     model_to_networkx,
+    random_variable_symbol,
 )
 
 
@@ -698,3 +700,37 @@ def test_model_to_mermaid_with_variable_with_space():
     %% Plates:
     """)
     assert model_to_mermaid(variable_with_space) == expected_mermaid_string.strip()
+
+
+def test_random_variable_symbol_uses_print_name():
+    with pm.Model() as model:
+        sigma = pm.HalfNormal("sigma")
+        nu = pm.InverseGamma("nu", 1, 1)
+        pm.StudentT("y", nu=nu, sigma=sigma, observed=[0.5, 1.0])
+
+    assert [random_variable_symbol(rv) for rv in model.basic_RVs] == [
+        "HalfNormal",
+        "InverseGamma",
+        "StudentT",
+    ]
+    assert "y([y ~ StudentT])" in model_to_mermaid(model)
+
+
+def test_random_variable_symbol_without_print_name():
+    class NamedSymbolicRV(SymbolicRandomVariable):
+        name = "named_symbolic"
+
+    class UnnamedSymbolicRV(SymbolicRandomVariable):
+        pass
+
+    rng = pytensor.shared(np.random.default_rng())
+    dummy_rng = rng.type()
+    dummy_next_rng, dummy_x = pt.random.normal(rng=dummy_rng, return_next_rng=True)
+
+    for op_type, expected in [
+        (NamedSymbolicRV, "Named_symbolic"),
+        (UnnamedSymbolicRV, "UnnamedSymbolic"),
+    ]:
+        op = op_type(inputs=[dummy_rng], outputs=[dummy_next_rng, dummy_x], ndim_supp=0)
+        _, x = op(rng)
+        assert random_variable_symbol(x) == expected
