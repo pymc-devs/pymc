@@ -355,9 +355,11 @@ def _save_sample_stats(
                 for chain_idx, chain_values in enumerate(value):
                     padded[chain_idx, : len(chain_values)] = chain_values
                 sample_stats_dict[stat] = padded
-                stat_dims[stat] = ["stage"]
             else:
-                sample_stats_dict[stat] = np.array(value)
+                # A single chain still needs the leading chain axis: without it
+                # the stage axis is labelled "chain" and sized n_stages.
+                sample_stats_dict[stat] = np.atleast_2d(value)
+            stat_dims[stat] = ["stage"]
 
         sample_stats = dict_to_dataset(
             sample_stats_dict,

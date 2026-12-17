@@ -18,6 +18,7 @@ import numpy as np
 import pytensor.tensor as pt
 import pytest
 import scipy.stats as st
+import xarray as xr
 
 from pytensor.compile.ops import wrap_py
 from xarray import DataTree
@@ -240,8 +241,8 @@ class TestSMC:
         assert mt.nchains == chains
         assert mt["x"].size == chains * draws
 
-    @pytest.mark.parametrize("chains", (2, 3))
-    def test_sample_stats_are_numeric(self, chains):
+    @pytest.mark.parametrize("chains", (1, 2, 3))
+    def test_sample_stats_are_numeric(self, chains, tmp_path):
         """Regression test for #5263: per-stage stats must not be object arrays."""
         with self.fast_model:
             with warnings.catch_warnings():
@@ -249,10 +250,19 @@ class TestSMC:
                 warnings.filterwarnings("ignore", "More chains .* than draws .*", UserWarning)
                 idata = pm.sample_smc(chains=chains, draws=10, progressbar=False)
 
+        assert idata.sample_stats.sizes["chain"] == chains
+
         for stat in ("beta", "log_marginal_likelihood"):
             values = idata.sample_stats[stat]
             assert values.dtype.kind != "O"
-            assert "chain" in values.dims
+            assert values.dims == ("chain", "stage")
+            assert values.sizes["chain"] == chains
+
+        path = tmp_path / "smc_sample_stats.nc"
+        idata.to_netcdf(path)
+        roundtrip = xr.open_datatree(path)
+        assert roundtrip.sample_stats.sizes["chain"] == chains
+        roundtrip.close()
 
     def test_convergence_checks(self, caplog):
         with caplog.at_level(logging.INFO):
