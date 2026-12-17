@@ -2776,7 +2776,8 @@ class Weibull(PositiveContinuous):
     ========  ====================================================
     Support   :math:`x \in [0, \infty)`
     Mean      :math:`\beta \Gamma(1 + \frac{1}{\alpha})`
-    Variance  :math:`\beta^2 \Gamma(1 + \frac{2}{\alpha} - \mu^2/\beta^2)`
+    Variance  :math:`\beta^2 \left[ \Gamma\left(1 + \frac{2}{\alpha}\right)
+              - \Gamma\left(1 + \frac{1}{\alpha}\right)^2 \right]`
     ========  ====================================================
 
     Parameters
@@ -2785,6 +2786,13 @@ class Weibull(PositiveContinuous):
         Shape parameter (alpha > 0).
     beta : tensor_like of float
         Scale parameter (beta > 0).
+
+    Examples
+    --------
+    .. code-block:: python
+
+        with pm.Model():
+            x = pm.Weibull("x", alpha=1.5, beta=1.0)
     """
 
     rv_type = WeibullBetaRV
