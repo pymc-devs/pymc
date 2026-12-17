@@ -505,9 +505,10 @@ class TestAR:
 
     @pytest.mark.parametrize("constant", (False, True))
     def test_batched_size(self, constant):
+        rng = np.random.default_rng(42)
         ar_order, steps, batch_size = 3, 100, 5
-        beta_tp = np.random.randn(batch_size, ar_order + int(constant))
-        y_tp = np.random.randn(batch_size, steps)
+        beta_tp = rng.standard_normal((batch_size, ar_order + int(constant)))
+        y_tp = rng.standard_normal((batch_size, steps))
         with Model() as t0:
             y = AR(
                 "y",
@@ -536,7 +537,7 @@ class TestAR:
             t1.compile_logp()(t1.initial_point()),
         )
 
-        y_eval = draw(y, draws=2)
+        y_eval = draw(y, draws=2, random_seed=rng)
         assert y_eval[0].shape == (batch_size, steps)
         assert not np.any(np.isclose(y_eval[0], y_eval[1]))
 
@@ -766,7 +767,7 @@ class TestGARCH11:
     @pytest.mark.parametrize("explicit_shape", (True, False))
     def test_batched_size(self, explicit_shape, batched_param):
         steps, batch_size = 100, 5
-        param_val = np.square(np.random.randn(batch_size))
+        param_val = np.square(np.random.default_rng(42).standard_normal(batch_size))
         init_kwargs = {
             "omega": 1.25,
             "alpha_1": 0.5,
