@@ -28,6 +28,9 @@ from pymc.pytensorf import find_rng_nodes, toposort_replace
 class ModelVar(Op):
     """A dummy Op that describes the purpose of a Model variable.
 
+    A plain ModelVar registers a variable only in model.named_vars.
+    Subclasses also register it in a specific model collection.
+
     The variable's ``name`` and ``dims`` are stored as Op properties (meta-information
     needed to reconstruct the Model), while the wrapped variable (and value) are inputs.
     """
@@ -89,8 +92,8 @@ class ModelDeterministic(ModelVar):
     pass
 
 
-class ModelNamed(ModelVar):
-    pass
+class ModelData(ModelVar):
+    """A variable registered in model.data_vars."""
 
 
 def model_free_rv(rv, value, transform, name, *dims):
@@ -109,8 +112,12 @@ def model_deterministic(rv, name, *dims):
     return ModelDeterministic(name=name, dims=dims)(rv)
 
 
+def model_data(rv, name, *dims):
+    return ModelData(name=name, dims=dims)(rv)
+
+
 def model_named(rv, name, *dims):
-    return ModelNamed(name=name, dims=dims)(rv)
+    return ModelVar(name=name, dims=dims)(rv)
 
 
 @node_rewriter([ViewOp])
@@ -147,8 +154,8 @@ def fgraph_from_model(
     ----------
     model: PyMC model
     inlined_views: bool, default False
-        Whether "view" variables (Deterministics and Data) should be inlined among RVs in the fgraph,
-        or show up as separate branches.
+        Whether deterministics, data and other named expressions should be inlined
+        among RVs in the fgraph or appear on separate branches.
 
     Returns
     -------
@@ -175,43 +182,26 @@ def fgraph_from_model(
             UserWarning,
         )
 
-    # Collect PyTensor variables
-    rvs_to_values = model.rvs_to_values
-    rvs = list(rvs_to_values.keys())
-    free_rvs = model.free_RVs
-    observed_rvs = model.observed_RVs
-    potentials = model.potentials
-    # We create views into Deterministics (using View Op) so that they don't show in between "main" variables
-    # We later remove these View Ops when we have a Deterministic ModelVar Op as a separator
-    old_deterministics = model.deterministics
-    deterministics = [
-        det if inlined_views else view_op(det, name=det.name) for det in old_deterministics
-    ]
-    # Value variables (we also have to decide whether to inline named ones)
-    old_value_vars = list(rvs_to_values.values())
-    data_vars = model.data_vars
-    unnamed_value_vars = [val for val in old_value_vars if val not in data_vars]
-    named_value_vars = [
-        val if inlined_views else view_op(val, name=val.name)
-        for val in old_value_vars
-        if val in data_vars
-    ]
-    value_vars = old_value_vars.copy()
-    if inlined_views:
-        # In this case we want to use the named_value_vars as the value_vars in RVs
-        for named_val in named_value_vars:
-            idx = value_vars.index(named_val)
-            value_vars[idx] = named_val
-    # Data vars that are not value vars
-    other_named_vars = [
-        var if inlined_views else view_op(var, name=var.name)
-        for var in data_vars
-        if var not in old_value_vars
-    ]
+    free_rvs = set(model.free_RVs)
+    observed_rvs = set(model.observed_RVs)
+    potentials = set(model.potentials)
+    deterministics = set(model.deterministics)
+    data_vars = set(model.data_vars)
 
-    model_vars = (
-        rvs + potentials + deterministics + other_named_vars + named_value_vars + unnamed_value_vars
-    )
+    # Keep RVs and potentials first, followed by deterministics and other named outputs.
+    main_vars = [*model.rvs_to_values, *model.potentials]
+    classified = {*main_vars, *deterministics}
+    view_vars = list(model.deterministics)
+    view_vars.extend(var for var in model.named_vars.values() if var not in classified)
+    named_vars = main_vars + view_vars
+
+    # A view lets us wrap a named output without redirecting its other clients.
+    if not inlined_views:
+        view_vars = [view_op(var, name=var.name) for var in view_vars]
+    model_vars = main_vars + view_vars
+    # Include unregistered value variables in the clone until the RV wrappers use them.
+    registered = set(named_vars)
+    model_vars.extend(value for value in model.rvs_to_values.values() if value not in registered)
 
     memo = {}
 
@@ -221,7 +211,7 @@ def fgraph_from_model(
     # 3. Symbolic coords dim lengths
     shared_vars_to_copy = find_rng_nodes(model_vars)
     shared_vars_to_copy += [v for v in model.dim_lengths.values() if isinstance(v, SharedVariable)]
-    shared_vars_to_copy += [v for v in model.named_vars.values() if isinstance(v, SharedVariable)]
+    shared_vars_to_copy += [v for v in named_vars if isinstance(v, SharedVariable)]
     for var in shared_vars_to_copy:
         new_var = deepcopy_shared_variable(var)
         # We can replace input variables by placing them in the memo
@@ -238,61 +228,31 @@ def fgraph_from_model(
     fgraph._coords = model._coords.copy()
     fgraph._dim_lengths = {k: memo.get(v, v) for k, v in model._dim_lengths.items()}
 
-    rvs_to_transforms = model.rvs_to_transforms
-    named_vars_to_dims = model.named_vars_to_dims
-
-    # Introduce dummy `ModelVar` Ops
-    free_rvs_to_transforms = {memo[k]: tr for k, tr in rvs_to_transforms.items()}
-    free_rvs_to_values = {memo[k]: memo[v] for k, v in zip(rvs, value_vars) if k in free_rvs}
-    observed_rvs_to_values = {
-        memo[k]: memo[v] for k, v in zip(rvs, value_vars) if k in observed_rvs
-    }
-    potentials = [memo[k] for k in potentials]
-    deterministics = [memo[k] for k in deterministics]
-    named_vars = [memo[k] for k in other_named_vars + named_value_vars]
-
-    vars = fgraph.outputs
-    new_vars = []
-    for var in vars:
-        name = var.name
-        dims = named_vars_to_dims.get(name, ())
-        if var in free_rvs_to_values:
-            new_var = model_free_rv(
-                var, free_rvs_to_values[var], free_rvs_to_transforms[var], name, *dims
-            )
-        elif var in observed_rvs_to_values:
-            new_var = model_observed_rv(var, observed_rvs_to_values[var], name, *dims)
-        elif var in potentials:
+    # Choose the wrapper from the original variable's role, before updating the memo.
+    replacements = []
+    for original, var in zip(named_vars, fgraph.outputs):
+        name = original.name
+        dims = model.named_vars_to_dims.get(name, ())
+        if original in free_rvs:
+            value = memo[model.rvs_to_values[original]]
+            new_var = model_free_rv(var, value, model.rvs_to_transforms[original], name, *dims)
+        elif original in observed_rvs:
+            value = memo[model.rvs_to_values[original]]
+            new_var = model_observed_rv(var, value, name, *dims)
+        elif original in potentials:
             new_var = model_potential(var, name, *dims)
-        elif var in deterministics:
+        elif original in deterministics:
             new_var = model_deterministic(var, name, *dims)
-        elif var in named_vars:
-            new_var = model_named(var, name, *dims)
+        elif original in data_vars:
+            new_var = model_data(var, name, *dims)
         else:
-            # Unnamed value variables
-            new_var = var
-        new_vars.append(new_var)
+            new_var = model_named(var, name, *dims)
+        replacements.append((var, new_var))
 
-    replacements = tuple(zip(vars, new_vars))
     toposort_replace(fgraph, replacements, reverse=True)
-
-    # Reference model vars in memo
-    inverse_memo = {v: k for k, v in memo.items()}
-    for var, model_var in replacements:
-        if not inlined_views and (
-            model_var.owner and isinstance(model_var.owner.op, ModelDeterministic | ModelNamed)
-        ):
-            # Ignore extra identity that will be removed at the end
-            var = var.owner.inputs[0]
-        original_var = inverse_memo[var]
-        memo[original_var] = model_var
-
-    # Remove the last outputs corresponding to unnamed value variables, now that they are graph inputs
-    first_idx_to_remove = len(fgraph.outputs) - len(unnamed_value_vars)
-    for _ in unnamed_value_vars:
-        fgraph.remove_output(first_idx_to_remove)
-
-    # Now that we have Deterministic dummy Ops, we remove the noisy `View`s from the graph
+    for idx in reversed(range(len(named_vars), len(fgraph.outputs))):
+        fgraph.remove_output(idx)
+    memo.update(zip(named_vars, fgraph.outputs, strict=True))
     remove_view_rewrite.apply(fgraph)
 
     return fgraph, memo
@@ -371,9 +331,11 @@ def model_from_fgraph(fgraph: FunctionGraph, mutate_fgraph: bool = False) -> Mod
             if var in model.basic_RVs:
                 var = view_op(var)
             model.deterministics.append(var)
-        elif isinstance(op, ModelNamed):
+        elif isinstance(op, ModelData):
             [var] = model_var.owner.inputs
             model.data_vars.append(var)
+        elif type(op) is ModelVar:
+            [var] = model_var.owner.inputs
         else:
             raise TypeError(f"Unexpected ModelVar type {type(op)}")
 
