@@ -73,6 +73,7 @@ jobs:
             tests/test_registry.py
             tests/sampling/test_codec.py
             tests/sampling/test_prepare.py
+            tests/sampling/step/test_loop.py
             tests/comm/test_identity.py
             tests/initial_point/test_root.py
             tests/step_methods/test_legacy_paths.py
