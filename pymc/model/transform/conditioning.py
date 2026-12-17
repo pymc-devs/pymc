@@ -28,10 +28,10 @@ from pymc.model.fgraph import (
     ModelFreeRV,
     ModelValuedVar,
     fgraph_from_model,
+    model_data,
     model_deterministic,
     model_free_rv,
     model_from_fgraph,
-    model_named,
     model_observed_rv,
 )
 from pymc.model.transform.basic import (
@@ -215,9 +215,9 @@ def do(
         # If there are any RVs in the graph we introduce the intervention as a deterministic
         if rvs_in_graph([intervention]):
             new_var = model_deterministic(intervention.copy(), name, *op.dims)
-        # Otherwise as a named variable (Constant or Shared data)
+        # Otherwise as data (Constant or Shared)
         else:
-            new_var = model_named(intervention, name, *op.dims)
+            new_var = model_data(intervention, name, *op.dims)
 
         replacements[model_var] = new_var
 

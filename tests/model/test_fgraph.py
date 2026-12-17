@@ -16,7 +16,7 @@ import pytensor.tensor as pt
 import pytest
 
 from pytensor import config, shared
-from pytensor.graph import Constant, FunctionGraph, graph_inputs, node_rewriter
+from pytensor.graph import Constant, FunctionGraph, ancestors, graph_inputs, node_rewriter
 from pytensor.graph.rewriting.basic import in2out
 from pytensor.tensor.exceptions import NotScalarConstantError
 
@@ -24,9 +24,9 @@ import pymc as pm
 
 from pymc.distributions.shape_utils import rv_size_is_none
 from pymc.model.fgraph import (
+    ModelData,
     ModelDeterministic,
     ModelFreeRV,
-    ModelNamed,
     ModelObservedRV,
     ModelPotential,
     ModelVar,
@@ -95,6 +95,44 @@ def test_basic():
     )
 
 
+@pytest.mark.parametrize("inline_views", (False, True))
+def test_named_variable_without_value(inline_views):
+    with pm.Model(coords={"obs": range(2)}) as model:
+        x = pm.Data("x", [0.0, 1.0], dims="obs")
+        mu = pm.Normal("mu")
+        y = pm.Normal.dist(mu=mu + x)
+        y.name = "y"
+        model.add_named_variable(y, dims="obs")
+
+    fg, memo = fgraph_from_model(model, inlined_views=inline_views)
+    assert type(memo[y].owner.op) is ModelVar
+    cloned = model_from_fgraph(fg)
+    assert cloned["y"] is not y
+    assert cloned.named_vars_to_dims["y"] == ("obs",)
+    assert cloned.data_vars == [cloned["x"]]
+    assert cloned.free_RVs == [cloned["mu"]]
+    assert cloned["y"] not in cloned.rvs_to_values
+    assert cloned["mu"] in ancestors([cloned["y"]])
+    point = {"mu": 0.3}
+    np.testing.assert_allclose(cloned.compile_logp()(point), model.compile_logp()(point))
+
+
+@pytest.mark.parametrize("inline_views", (False, True))
+def test_shared_named_observed_value(inline_views):
+    """Cloning preserves a shared named observation without adding it to data_vars."""
+    with pm.Model() as model:
+        x = shared(np.array(1.0, dtype=config.floatX), name="x")
+        model.add_named_variable(x)
+        pm.Normal("obs1", observed=x)
+        pm.Normal("obs2", observed=x)
+
+    fg, _ = fgraph_from_model(model, inlined_views=inline_views)
+    cloned = model_from_fgraph(fg)
+    assert cloned.rvs_to_values[cloned["obs1"]] is cloned["x"]
+    assert cloned.rvs_to_values[cloned["obs2"]] is cloned["x"]
+    assert not cloned.data_vars
+
+
 def same_storage(shared_1, shared_2) -> bool:
     """Check if two shared variables have the same storage containers (i.e., they point to the same memory)."""
     return shared_1.container.storage is shared_2.container.storage
@@ -116,10 +154,10 @@ def test_data(inline_views):
         obs = pm.Normal("obs", mu=mu, sigma=sigma, observed=y, dims=("test_dim",))
 
     m_fgraph, memo = fgraph_from_model(m_old, inlined_views=inline_views)
-    assert isinstance(memo[x].owner.op, ModelNamed)
-    assert isinstance(memo[y].owner.op, ModelNamed)
-    assert isinstance(memo[sigma].owner.op, ModelNamed)
-    assert isinstance(memo[b0].owner.op, ModelNamed)
+    assert isinstance(memo[x].owner.op, ModelData)
+    assert isinstance(memo[y].owner.op, ModelData)
+    assert isinstance(memo[sigma].owner.op, ModelData)
+    assert isinstance(memo[b0].owner.op, ModelData)
     mu_inp = memo[mu].owner.inputs[0]
     obs = memo[obs]
     if not inline_views:
