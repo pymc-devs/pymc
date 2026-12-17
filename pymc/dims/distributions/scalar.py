@@ -358,7 +358,33 @@ class InverseGamma(PositiveDimDistribution):
 
 
 @copy_docstring(regular_dists.Wald)
-class Wald(PositiveDimDistribution):
+class Wald(DimDistribution):
+    def __new__(
+        cls,
+        name,
+        mu=None,
+        lam=None,
+        *,
+        phi=None,
+        alpha=0.0,
+        default_transform=UNSET,
+        observed=None,
+        **kwargs,
+    ):
+        if observed is None and default_transform is UNSET:
+            default_transform = IntervalTransform(alpha, float("inf"))
+        return super().__new__(
+            cls,
+            name,
+            mu=mu,
+            lam=lam,
+            phi=phi,
+            alpha=alpha,
+            default_transform=default_transform,
+            observed=observed,
+            **kwargs,
+        )
+
     xrv_op = ptxr.as_xrv(wald)
 
     @classmethod

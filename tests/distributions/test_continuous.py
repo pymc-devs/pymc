@@ -29,6 +29,7 @@ import pymc as pm
 from pymc.distributions.continuous import get_tau_sigma, interpolated
 from pymc.distributions.dist_math import clipped_beta_rvs
 from pymc.logprob.basic import icdf, logcdf, logp
+from pymc.logprob.transforms import IntervalTransform
 from pymc.logprob.utils import ParameterValueError
 from pymc.pytensorf import floatX
 from pymc.testing import (
@@ -150,6 +151,84 @@ class TestBoundedContinuous:
         assert np.array_equal(upper.eval(), [np.inf, np.inf])
         assert np.array_equal(lower_interval.eval(), [-1])
         assert upper_interval is None
+
+    def test_wald_default_transform_alpha_zero_and_constant(self):
+        with pm.Model() as model:
+            pm.Wald("w_default", mu=1.0, lam=2.0)
+            pm.Wald("w_const", mu=1.0, lam=2.0, alpha=5.0)
+            pm.Wald("w_vec", mu=1.0, lam=2.0, alpha=np.array([0.0, 3.0, 5.0]))
+
+        for name, expected_lower in [
+            ("w_default", 0.0),
+            ("w_const", 5.0),
+            ("w_vec", np.array([0.0, 3.0, 5.0])),
+        ]:
+            rv = model.named_vars[name]
+            transform = model.rvs_to_transforms[rv]
+            assert isinstance(transform, IntervalTransform)
+            assert model.rvs_to_values[rv].name == f"{name}_interval__"
+
+            _, lower_interval, upper_interval = self.get_dist_params_and_interval_bounds(
+                model, name
+            )
+            assert upper_interval is None
+            np.testing.assert_allclose(lower_interval.eval(), expected_lower)
+
+            mapped = transform.backward(
+                np.array([-10.0, 0.0, 10.0], dtype=float)
+                if np.ndim(expected_lower) == 0
+                else np.full(3, -10.0),
+                *rv.owner.inputs,
+            ).eval()
+            assert np.all(mapped > expected_lower)
+
+        # Avoids diverging / -inf logp near the alpha=5.0 lower boundary
+        logp_fn = model.compile_logp()
+        ip = model.initial_point()
+        assert np.isfinite(logp_fn(ip))
+        assert np.isfinite(logp_fn({**ip, "w_const_interval__": np.array(-10.0)}))
+
+    def test_wald_default_transform_symbolic_alpha(self):
+        with pm.Model() as model:
+            alpha = pm.Uniform("alpha", lower=1.0, upper=5.0)
+            w = pm.Wald("w", mu=1.0, lam=2.0, alpha=alpha)
+
+        transform = model.rvs_to_transforms[w]
+        assert isinstance(transform, IntervalTransform)
+        assert model.rvs_to_values[w].name == "w_interval__"
+
+        _, lower_interval, upper_interval = self.get_dist_params_and_interval_bounds(model, "w")
+        assert lower_interval is alpha
+        assert upper_interval is None
+
+        ip = model.initial_point()
+        assert np.isfinite(model.compile_logp()(ip))
+        assert np.all(np.isfinite(model.compile_dlogp()(ip)))
+
+        # Unconstrained mapping respects the symbolic alpha value at runtime
+        assert np.isclose(
+            transform.backward(-5.0, *w.owner.inputs).eval({alpha: 3.5}),
+            np.exp(-5.0) + 3.5,
+        )
+
+    @pytest.mark.parametrize("symbolic_alpha", [False, True])
+    def test_wald_sampling_with_alpha(self, symbolic_alpha):
+        with pm.Model() as model:
+            alpha = pm.Uniform("alpha", lower=1.0, upper=5.0) if symbolic_alpha else 5.0
+            pm.Wald("w", mu=1.0, lam=2.0, alpha=alpha)
+            idata = pm.sample(
+                300,
+                tune=300,
+                chains=2,
+                cores=1,
+                random_seed=1,
+                progressbar=False,
+                compute_convergence_checks=False,
+            )
+
+        assert int(idata.sample_stats["diverging"].sum()) == 0
+        lower = idata.posterior["alpha"].values if symbolic_alpha else 5.0
+        assert np.all(idata.posterior["w"].values > lower)
 
 
 def laplace_asymmetric_logpdf(value, kappa, b, mu):

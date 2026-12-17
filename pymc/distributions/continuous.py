@@ -948,7 +948,7 @@ class WaldRV(RandomVariable):
 wald = WaldRV()
 
 
-class Wald(PositiveContinuous):
+class Wald(BoundedContinuous):
     r"""
     Wald distribution.
 
@@ -1029,6 +1029,7 @@ class Wald(PositiveContinuous):
     """
 
     rv_op = wald
+    bound_args_indices = (4, None)  # lower-bounded by `alpha`
 
     @classmethod
     def dist(
@@ -1116,6 +1117,11 @@ class Wald(PositiveContinuous):
             alpha >= 0,
             msg="mu > 0, lam > 0, alpha >= 0",
         )
+
+
+@_default_transform.register(Wald)
+def wald_default_transform(op, rv):
+    return bounded_cont_transform(op, rv, Wald.bound_args_indices)
 
 
 class BetaClippedRV(BetaRV):

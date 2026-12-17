@@ -16,7 +16,7 @@ import pytest
 
 from pytensor.xtensor import as_xtensor
 
-from pymc import Model
+from pymc import Model, sample
 from pymc import distributions as regular_distributions
 from pymc.dims import (
     Bernoulli,
@@ -52,6 +52,7 @@ from pymc.dims import (
     Wald,
     Weibull,
 )
+from pymc.dims.distributions.transforms import IntervalTransform
 from tests.dims.utils import assert_equivalent_logp_graph, assert_equivalent_random_graph
 
 pytestmark = pytest.mark.filterwarnings("error")
@@ -329,6 +330,74 @@ def test_wald():
 
     assert_equivalent_random_graph(model, reference_model)
     assert_equivalent_logp_graph(model, reference_model)
+
+
+def test_wald_default_transform():
+    alpha_xt = as_xtensor([1.0, 2.0, 3.0], dims="b")
+    coords = {"a": range(2), "b": range(3)}
+    with Model(coords=coords) as model:
+        Wald("w0", mu=2.0, lam=3.0)
+        Wald("w5", mu=1.0, lam=2.0, alpha=5.0, dims="a")
+        Wald("w_trans", mu=2.0, lam=3.0, alpha=alpha_xt, dims=("b", "a"))
+
+    ip = model.initial_point()
+    for name, expected_lower in [
+        ("w0", 0.0),
+        ("w5", 5.0),
+        ("w_trans", np.array([[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]])),
+    ]:
+        model_rv = model.named_vars[name]
+        value_var = model.rvs_to_values[model_rv]
+        transform = model.rvs_to_transforms[model_rv]
+        assert isinstance(transform, IntervalTransform)
+        assert value_var.name == f"{name}_interval__"
+        assert np.isinf(transform.upper.eval())
+
+        unconstrained = as_xtensor(
+            np.full_like(ip[value_var.name], -10.0),
+            dims=value_var.dims,
+        )
+        mapped = transform.backward(unconstrained).eval()
+        assert np.all(mapped > expected_lower)
+
+    assert np.isfinite(model.compile_logp()(ip))
+    assert np.isfinite(model.compile_logp()({**ip, "w5_interval__": np.full(2, -10.0)}))
+
+
+def test_wald_symbolic_alpha():
+    coords = {"a": range(3)}
+    with Model(coords=coords) as model:
+        alpha = HalfNormal("alpha", sigma=1.0)
+        with pytest.raises(NotImplementedError, match="must be a constant"):
+            Wald("w", mu=1.0, lam=2.0, alpha=alpha, dims="a")
+
+        Wald(
+            "w_obs",
+            mu=1.0,
+            lam=2.0,
+            alpha=alpha,
+            observed=as_xtensor([2.0, 3.0, 4.0], dims="a"),
+        )
+
+    assert np.isfinite(model.compile_logp()(model.initial_point()))
+
+
+def test_wald_sampling_with_alpha():
+    coords = {"a": range(2)}
+    with Model(coords=coords) as model:
+        Wald("w", mu=1.0, lam=2.0, alpha=5.0, dims="a")
+        idata = sample(
+            300,
+            tune=300,
+            chains=2,
+            cores=1,
+            random_seed=1,
+            progressbar=False,
+            compute_convergence_checks=False,
+        )
+
+    assert int(idata.sample_stats["diverging"].sum()) == 0
+    assert np.all(idata.posterior["w"].values > 5.0)
 
 
 def test_weibull():
