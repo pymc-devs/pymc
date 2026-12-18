@@ -15,5 +15,6 @@
 
 from pymc.comm import base
 from pymc.comm.base import Comm
+from pymc.comm.identity import IDENTITY, IdentityComm
 
-__all__ = ["Comm", "base"]
+__all__ = ["IDENTITY", "Comm", "IdentityComm", "base"]
