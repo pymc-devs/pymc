@@ -11,9 +11,6 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-
-"""Core model classes, context management, and variable registration."""
-
 from __future__ import annotations
 
 import copy
@@ -489,12 +486,10 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
 
     @property
     def parent(self):
-        """The parent model, or ``None`` for a root model."""
         return self._parent
 
     @property
     def root(self):
-        """The outermost model in this model's hierarchy."""
         model = self
         while not model.isroot:
             model = model.parent
@@ -502,7 +497,6 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
 
     @property
     def isroot(self):
-        """Whether this model has no parent."""
         return self.parent is None
 
     def logp_dlogp_function(
@@ -1142,7 +1136,6 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
 
     @property
     def prefix(self) -> str:
-        """The model's hierarchical prefix for variable names."""
         if self.isroot or not self.parent.prefix:
             name = self.name
         else:

@@ -11,9 +11,6 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-
-"""Multiprocess sampling and coordination of MCMC chains."""
-
 from __future__ import annotations
 
 import ctypes
@@ -56,7 +53,10 @@ logger = logging.getLogger(__name__)
 
 
 class ParallelSamplingError(Exception):
-    """A sampling failure associated with a specific worker chain."""
+    """A chain failed in a worker process.
+
+    If the worker sent an exception, inspect ``__cause__`` for its traceback.
+    """
 
     def __init__(self, message, chain):
         super().__init__(message)
@@ -401,7 +401,6 @@ class ProcessAdapter:
             raise
 
     def start(self):
-        """Tell the worker process to begin sampling."""
         self._send("start")
 
     def write_next(self):
@@ -415,15 +414,12 @@ class ProcessAdapter:
         self._send("write_next")
 
     def abort(self):
-        """Ask the worker process to stop."""
         self._send("abort")
 
     def join(self, timeout=None):
-        """Wait for the worker process to exit, up to the given timeout."""
         self._process.join(timeout)
 
     def terminate(self):
-        """Force the worker process to stop."""
         self._process.terminate()
 
     @staticmethod
@@ -460,7 +456,6 @@ class ProcessAdapter:
 
     @staticmethod
     def terminate_all(processes, patience=2):
-        """Request worker shutdown and attempt to join each worker."""
         for process in processes:
             try:
                 process.abort()

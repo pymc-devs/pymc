@@ -11,9 +11,6 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-
-"""Utilities for pruning model graphs and replacing minibatches with full inputs."""
-
 from collections.abc import Sequence
 
 from pytensor.graph import ancestors

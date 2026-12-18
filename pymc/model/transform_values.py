@@ -12,8 +12,6 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
-"""Conversion of model sample datasets between constrained and unconstrained scales."""
-
 from collections.abc import Sequence
 
 import pytensor

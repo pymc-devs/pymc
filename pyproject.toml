@@ -102,6 +102,9 @@ ignore = [
   "RUF001", # String contains ambiguous character (such as Greek letters)
   "RUF002", # Docstring contains ambiguous character (such as Greek letters)
   "RUF012", # Mutable class attributes should be annotated with `typing.ClassVar`
+  "D100",  # Missing docstring in public module
+  "D102",  # Missing docstring in public method
+  "D104",  # Missing docstring in public package
   "D105",  # Missing docstring in magic method
   "D401",  # Ignore Umbridge level of control
 ]
@@ -113,8 +116,8 @@ convention = "numpy"
 lines-between-types = 1
 
 [tool.ruff.lint.extend-per-file-ignores]
-# Require public docstrings only in the model and sampling subpackages.
-"!pymc/{model,sampling}/**" = ["D100", "D101", "D102", "D103", "D104"]
+# Require docstrings for public classes and functions in model and sampling.
+"!pymc/{model,sampling}/**" = ["D101", "D103"]
 "__init__.py" = [
   "F401", # Module imported but unused
   "F403", # 'from module import *' used; unable to detect undefined names

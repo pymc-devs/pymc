@@ -11,9 +11,6 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
-
-"""Extraction and reinsertion of named deterministic variables."""
-
 from collections.abc import Sequence
 
 from pytensor.graph import Apply, Op, ancestors
@@ -45,12 +42,10 @@ class ModelAnchor(Op):
         self.name = name
 
     def make_node(self, var):
-        """Create an anchor node whose output has the input variable's type."""
         assert isinstance(var, Variable)
         return Apply(self, [var], [var.type()])
 
     def perform(self, *args, **kwargs):
-        """Raise an error if an anchor is executed."""
         raise RuntimeError("ModelAnchors should never be in a final graph!")
 
 
