@@ -25,6 +25,7 @@ __all__ = [
     "TraceDirectoryError",
     "TruncationError",
     "UndefinedMomentException",
+    "UnsupportedControl",
 ]
 
 
@@ -107,3 +108,27 @@ class BlockModelAccessError(RuntimeError):
 
 class UndefinedMomentException(Exception):
     pass
+
+
+class UnsupportedControl(NotImplementedError):
+    """An optional operation that a sampler, run handle or storage doesn't support.
+
+    Examples are resuming or extending a run, or pausing it.
+
+    Parameters
+    ----------
+    control : str
+        The operation, such as ``"resume"`` or ``"pause"``.
+    sampler : str, optional
+        The name of the sampler (or the storage) that doesn't support it.
+    """
+
+    def __init__(self, control: str, sampler: str | None = None):
+        super().__init__(control, sampler)
+        self.control = control
+        self.sampler = sampler
+
+    def __str__(self) -> str:
+        if self.sampler is None:
+            return f"{self.control!r} is not supported"
+        return f"{self.control!r} is not supported by {self.sampler!r}"
