@@ -2566,20 +2566,12 @@ class StickBreakingWeights(SimplexContinuous):
         logp += -K * betaln(1, alpha)
         logp += alpha * pt.log(value[..., -1])
 
-        logp = pt.switch(
-            pt.or_(
-                pt.any(
-                    pt.and_(pt.le(value, 0), pt.ge(value, 1)),
-                    axis=-1,
-                ),
-                pt.or_(
-                    pt.bitwise_not(pt.allclose(value.sum(-1), 1)),
-                    pt.neq(value.shape[-1], K + 1),
-                ),
-            ),
-            -np.inf,
-            logp,
+        in_support = (
+            pt.all((0 < value) & (value < 1), axis=-1)
+            & pt.allclose(value.sum(-1), 1)
+            & pt.eq(value.shape[-1], K + 1)
         )
+        logp = pt.switch(in_support, logp, -np.inf)
 
         return check_parameters(
             logp,

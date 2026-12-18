@@ -140,6 +140,14 @@ def modelcontext(model: BaseModel | None) -> BaseModel:
     return model
 
 
+def _coord_values_as_tuple(values: Iterable) -> tuple:
+    # Iterating over a DataArray yields 0-d DataArrays, which break DataTree export.
+    if isinstance(values, xr.DataArray):
+        values = values.values
+    # Store immutable coordinate values that support tuple.index().
+    return tuple(values)
+
+
 class ValueGradFunction:
     """Create a PyTensor function that computes a value and its gradient.
 
@@ -943,7 +951,7 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
                     actual=len_cvals,
                     expected=new_length,
                 )
-            self._coords[name] = tuple(coord_values)
+            self._coords[name] = _coord_values_as_tuple(coord_values)
         dim_length = self.dim_lengths[name]
         if not isinstance(dim_length, SharedVariable):
             raise TypeError(
@@ -1114,8 +1122,7 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
                         actual=len(new_coords),
                         expected=new_length,
                     )
-                # store it as tuple for immutability as in add_coord
-                self._coords[dname] = tuple(new_coords)
+                self._coords[dname] = _coord_values_as_tuple(new_coords)
 
         shared_object.set_value(values)
 
@@ -1890,15 +1897,7 @@ class Model(BaseModel):
                 f"Either `values` or `length` must be specified for the '{name}' dimension."
             )
         if values is not None:
-            # xarray DataArrays passed as coord values must be unwrapped.
-            # tuple(DataArray) iterates yielding 0-d DataArrays instead of plain values,
-            # which breaks np.array_equal comparisons and DataTree export.
-            if isinstance(values, xr.DataArray):
-                values = values.values
-
-            # Conversion to a tuple ensures that the coordinate values are immutable.
-            # Also unlike numpy arrays the's tuple.index(...) which is handy to work with.
-            values = tuple(values)
+            values = _coord_values_as_tuple(values)
         if name in self.coords:
             if not np.array_equal(values, self.coords[name]):
                 raise ValueError(f"Duplicate and incompatible coordinate: {name}.")

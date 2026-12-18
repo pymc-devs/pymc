@@ -268,6 +268,9 @@ class BetaBinomial(Discrete):
                 f"BetaBinomial.logcdf expects a scalar value but received a {np.ndim(value)}-dimensional object."
             )
 
+        if value.dtype.startswith("float"):
+            value = pt.floor(value)
+
         safe_lower = pt.switch(pt.lt(value, 0), value, 0)
         res = pt.switch(
             pt.lt(value, 0),
@@ -506,6 +509,9 @@ class DiscreteWeibull(Discrete):
         )
 
     def logcdf(value, q, beta):
+        if value.dtype.startswith("float"):
+            value = pt.floor(value)
+
         res = pt.switch(
             pt.lt(value, 0),
             -np.inf,
@@ -835,8 +841,11 @@ class Geometric(Discrete):
         )
 
     def logcdf(value, p):
+        if value.dtype.startswith("float"):
+            value = pt.floor(value)
+
         res = pt.switch(
-            pt.lt(value, 0),
+            pt.lt(value, 1),
             -np.inf,
             pt.log1mexp(pt.log1p(-p) * value),
         )
