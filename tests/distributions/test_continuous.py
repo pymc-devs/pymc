@@ -2598,3 +2598,33 @@ class TestInterpolated(BaseTestDistributionRandom):
                     extra_args={"rng": pytensor.shared(rng)},
                     ref_rand=ref_rand,
                 )
+
+
+@pytest.mark.parametrize(
+    "build_output",
+    [
+        lambda value: logp(pm.HalfCauchy.dist(beta=1.0), value),
+        lambda value: logp(pm.HalfStudentT.dist(nu=3.0, sigma=1.0), value),
+        lambda value: logp(pm.SkewNormal.dist(mu=0.0, sigma=1.0, alpha=1.0), value),
+        lambda value: logp(pm.SkewStudentT.dist(a=1.0, b=2.0, mu=0.0, sigma=1.0), value),
+        lambda value: icdf(pm.Normal.dist(mu=0.0, sigma=1.0), value),
+        lambda value: icdf(pm.HalfNormal.dist(sigma=1.0), value),
+        lambda value: icdf(pm.LogNormal.dist(mu=0.0, sigma=1.0), value),
+        lambda value: pm.distributions.distribution.support_point(
+            pm.Moyal.dist(mu=value, sigma=1.0)
+        ),
+    ],
+    ids=[
+        "HalfCauchy logp",
+        "HalfStudentT logp",
+        "SkewNormal logp",
+        "SkewStudentT logp",
+        "Normal icdf",
+        "HalfNormal icdf",
+        "LogNormal icdf",
+        "Moyal support_point",
+    ],
+)
+def test_does_not_upcast_to_float64(build_output):
+    with pytensor.config.change_flags(floatX="float32", warn_float64="raise"):
+        assert build_output(pt.scalar("value")).dtype == "float32"

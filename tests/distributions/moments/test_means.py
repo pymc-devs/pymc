@@ -13,6 +13,7 @@
 #   limitations under the License.
 
 import numpy as np
+import pytensor
 import pytest
 
 from pytensor.compile.mode import Mode
@@ -275,3 +276,15 @@ def test_mean_equal_expected(dist, dist_params, expected):
 def test_no_mean(dist, dist_params):
     with pytest.raises((UndefinedMomentException, NotImplementedError)):
         mean(dist.dist(**dist_params))
+
+
+@pytest.mark.parametrize(
+    ["dist", "dist_params"],
+    [
+        [Moyal, {"mu": 0.0, "sigma": 1.0}],
+        [Rice, {"b": 1.0, "sigma": 1.0}],
+    ],
+)
+def test_mean_does_not_upcast_to_float64(dist, dist_params):
+    with pytensor.config.change_flags(floatX="float32", warn_float64="raise"):
+        assert mean(dist.dist(**dist_params)).dtype == "float32"

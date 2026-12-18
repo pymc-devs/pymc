@@ -533,6 +533,10 @@ class TestLaplaceEigenbasis:
         expected = ((np.pi * np.asarray(j) / (2 * L[0])) ** 2)[:, None]
         np.testing.assert_allclose(calc_eigenvalues(L, [4], **kwargs), expected)
 
+    def test_eigenvalues_do_not_upcast_to_float64(self):
+        with pytensor.config.change_flags(floatX="float32", warn_float64="raise"):
+            assert calc_eigenvalues(pt.vector("L", shape=(1,)), [4]).dtype == "float32"
+
     def test_eigenvalues_2d_shape_and_constant_mode(self):
         L = np.array([3.0, 4.0])
         m = [3, 2]
