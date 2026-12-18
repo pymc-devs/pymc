@@ -10,6 +10,12 @@ title: "DOC: <Please write a comprehensive title after the 'DOC: ' prefix>"
 labels: [docs]
 
 body:
+- type: markdown
+  attributes:
+    value: >
+      See [Issues and feature requests](https://github.com/pymc-devs/pymc/blob/main/CONTRIBUTING.md#issues-and-feature-requests)
+      and the [AI policy for issues and discussions](https://github.com/pymc-devs/pymc/blob/main/CONTRIBUTING.md#issues-and-discussions).
+
 - type: textarea
   attributes:
     label: "Issue with current documentation:"
@@ -25,3 +31,12 @@ body:
     description: >
       Please describe as clearly as possible what topics you think are missing
       from the current documentation.
+
+- type: textarea
+  attributes:
+    label: "Context for the issue:"
+    description: >
+      If this affects your own work, tell us what you were trying to do and
+      where you got stuck. This helps us prioritize.
+  validations:
+    required: false
