@@ -15,7 +15,7 @@ Tell us whether and how the issue affects your own work. Keep the report concise
 
 PyMC has accumulated a fair amount of legacy code over the years. Some of it is rarely used, and we may prefer to retire it rather than invest in maintaining it.
 
-Even in widely used code, some apparent bugs reflect trade-offs that are hard to navigate. PyMC may reorder floating-point operations for speed at the cost of some precision, or simplify `x / x` to `1` even though `0 / 0` is undefined. Folding constants early simplifies the graph but can prevent later rewrites from stabilizing an expression. Checking and adding guards for narrow corner-cases adds runtime to all models, making the software worse as a whole. 
+Even in widely used code, some apparent bugs reflect trade-offs that are hard to navigate. PyMC may reorder floating-point operations for speed at the cost of some precision, or simplify `x / x` to `1` even though `0 / 0` is undefined. Folding constants early simplifies the graph but can prevent later rewrites from stabilizing an expression. Checking and adding guards for narrow corner-cases adds runtime to all models, making the software worse as a whole.
 
 Bug hunts in rarely used code and reports that simply illustrate known trade-offs are unlikely to help unless they reveal wider consequences. More generally, if you have enough context, consider what addressing an issue would cost in performance or code complexity. You may well conclude it's not worth pursuing.
 
