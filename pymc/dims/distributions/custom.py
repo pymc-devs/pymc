@@ -101,7 +101,7 @@ class CustomDist(DimDistribution):
     which raises if forward sampling is attempted::
 
         def normal_logp(value, mu, sigma):
-            return -0.5 * ((value - mu) / sigma) ** 2 - ptxm.log(sigma * np.sqrt(2 * np.pi))
+            return -0.5 * ((value - mu) / sigma) ** 2 - ptxm.log(sigma * ptxm.sqrt(2 * np.pi))
 
 
         with pm.Model(coords={"city": range(5)}) as model:
