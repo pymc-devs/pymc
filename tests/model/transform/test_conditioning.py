@@ -32,6 +32,8 @@ from pymc.model.transform.conditioning import (
 from pymc.model.transform.optimization import freeze_dims_and_data
 from pymc.variational.minibatch_rv import create_minibatch_rv
 
+pytestmark = pytest.mark.filterwarnings("error")
+
 
 def test_observe():
     with pm.Model() as m_old:
@@ -347,7 +349,7 @@ def test_change_value_transforms():
         new_p = untransformed_p["p"]
         assert untransformed_p.rvs_to_transforms[new_p] is None
         assert untransformed_p.rvs_to_values[new_p].name == "p"
-        std_q = ((1 / pm.find_hessian({"p": mean_q}, vars=[new_p])) ** 0.5)[0]
+        std_q = ((-1 / pm.find_hessian({"p": mean_q}, vars=[new_p], negate_output=False)) ** 0.5)[0]
 
     np.testing.assert_allclose(np.round(mean_q, 2), 0.67)
     np.testing.assert_allclose(np.round(std_q[0], 2), 0.16)

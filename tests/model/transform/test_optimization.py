@@ -20,10 +20,12 @@ from pytensor.graph import Constant
 from pymc import Deterministic, do
 from pymc.data import Data
 from pymc.distributions import HalfNormal, Normal
-from pymc.exceptions import NotConstantValueError
+from pymc.exceptions import ImputationWarning, NotConstantValueError
 from pymc.model import Model
 from pymc.model.transform.optimization import freeze_dims_and_data
 from pymc.pytensorf import constant_fold
+
+pytestmark = pytest.mark.filterwarnings("error")
 
 
 def test_freeze_dims_and_data():
@@ -161,7 +163,8 @@ def test_freeze_dim_after_do_intervention():
         mu = Data("mu", [0, 1, 2, 3, 4], dims="test_dim")
         x = Normal("x", mu=mu, dims="test_dim")
 
-    do_m = do(m, {mu: mu * 100})
+    with pytest.warns(UserWarning, match="Intervention expression references"):
+        do_m = do(m, {mu: mu * 100})
     assert do_m["x"].type.shape == (None,)
 
     frozen_do_m = freeze_dims_and_data(do_m)
@@ -172,7 +175,8 @@ def test_freeze_dims_and_data_partially_observed_rv():
     # Regression test for #7387
 
     with Model(coords={"a": [0, 1, 2]}) as model:
-        y = Normal("y", 0, observed=[0, 0, np.nan], dims="a")
+        with pytest.warns(ImputationWarning, match="Data in y contains missing values"):
+            y = Normal("y", 0, observed=[0, 0, np.nan], dims="a")
 
     with pytest.raises(NotConstantValueError):
         constant_fold([y.shape])

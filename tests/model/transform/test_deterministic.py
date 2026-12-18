@@ -23,6 +23,8 @@ from pymc.model.transform.deterministic import (
 )
 from pymc.testing import assert_equivalent_model
 
+pytestmark = pytest.mark.filterwarnings("error")
+
 
 @pytest.mark.parametrize(
     "var_names, remaining",
