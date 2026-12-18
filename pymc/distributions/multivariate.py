@@ -2016,14 +2016,15 @@ class KroneckerNormal(Continuous):
         Parameters
         ----------
         value: numeric
-            Value for which log-probability is calculated.
+            Observations with shape ``(..., N)``, where the last axis is the event.
 
         Returns
         -------
         TensorVariable
+            One log-probability per observation, with shape ``value.shape[:-1]``.
         """
         # Computes the quadratic (x-mu)^T @ K^-1 @ (x-mu) and log(det(K))
-        if value.ndim > 2 or value.ndim == 0:
+        if value.ndim == 0:
             raise ValueError(f"Invalid dimension for value: {value.ndim}")
         if value.ndim == 1:
             onedim = True
@@ -2032,6 +2033,9 @@ class KroneckerNormal(Continuous):
             onedim = False
 
         delta = value - mu
+        if value.ndim > 2:
+            # kron_dot expects a matrix with one column per observation after transposing.
+            delta = delta.reshape((-1, delta.shape[-1]))
 
         eigh_iterable = map(eigh, covs)
         eigs_sep, Qs = zip(*eigh_iterable)  # Unzip
@@ -2051,6 +2055,8 @@ class KroneckerNormal(Continuous):
         quad = pt.vecdot(sqrt_quad.T, sqrt_quad.T)
         if onedim:
             quad = quad[0]
+        elif value.ndim > 2:
+            quad = quad.reshape(value.shape[:-1])
 
         a = -(quad + logdet + N * pt.log(2 * np.pi)) / 2.0
         return a
