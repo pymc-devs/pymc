@@ -685,7 +685,7 @@ class Matern52(Stationary):
 
     def full_from_distance(self, dist: TensorLike, squared: bool = False) -> TensorVariable:
         r = self._sqrt(dist) if squared else dist
-        return (1.0 + np.sqrt(5.0) * r + 5.0 / 3.0 * pt.square(r)) * pt.exp(-1.0 * np.sqrt(5.0) * r)
+        return (1.0 + pt.sqrt(5.0) * r + 5.0 / 3.0 * pt.square(r)) * pt.exp(-1.0 * pt.sqrt(5.0) * r)
 
     def power_spectral_density(self, omega: TensorLike) -> TensorVariable:
         r"""
@@ -738,7 +738,7 @@ class Matern32(Stationary):
 
     def full_from_distance(self, dist: TensorLike, squared: bool = False) -> TensorVariable:
         r = self._sqrt(dist) if squared else dist
-        return (1.0 + np.sqrt(3.0) * r) * pt.exp(-np.sqrt(3.0) * r)
+        return (1.0 + pt.sqrt(3.0) * r) * pt.exp(-pt.sqrt(3.0) * r)
 
     def power_spectral_density(self, omega: TensorLike) -> TensorVariable:
         r"""
