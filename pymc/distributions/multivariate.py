@@ -287,7 +287,7 @@ class MvNormal(Continuous):
         """
         quaddist, logdet, posdef = quaddist_chol(value, mu, cov)
         k = value.shape[-1].astype("floatX")
-        norm = -0.5 * k * np.log(2 * np.pi)
+        norm = -0.5 * k * pt.log(2 * np.pi)
         return check_parameters(
             norm - 0.5 * quaddist - logdet,
             posdef,
@@ -1071,7 +1071,7 @@ class Wishart(Continuous):
             (
                 (nu - p - 1) * log_det_X
                 - tr_term
-                - nu * p * pt.log(2)
+                - nu * p * pt.log(2.0)
                 - nu * log_det_V
                 - 2 * multigammaln(nu / 2.0, p)
             )
@@ -1142,7 +1142,7 @@ def _lkj_normalizing_constant(eta, n):
     eta = pt.cast(eta, pytensor.config.floatX)
     k = pt.arange(1, n)
     return (n - 1) * gammaln(eta + 0.5 * (n - 1)) - (
-        0.5 * k * np.log(np.pi) + gammaln(eta + 0.5 * (n - 1 - k))
+        0.5 * k * pt.log(np.pi) + gammaln(eta + 0.5 * (n - 1 - k))
     ).sum()
 
 
@@ -1860,7 +1860,7 @@ class MatrixNormal(Continuous):
         m = rowchol.shape[-1]
         n = colchol.shape[-1]
 
-        norm = -0.5 * m * n * np.log(2 * np.pi)
+        norm = -0.5 * m * n * pt.log(2 * np.pi)
         return norm - 0.5 * trquaddist - m * half_collogdet - n * half_rowlogdet
 
 
@@ -2563,7 +2563,7 @@ class StickBreakingWeights(SimplexContinuous):
             ),
             axis=-1,
         )
-        logp += -K * betaln(1, alpha)
+        logp += -K * betaln(1.0, alpha)
         logp += alpha * pt.log(value[..., -1])
 
         logp = pt.switch(

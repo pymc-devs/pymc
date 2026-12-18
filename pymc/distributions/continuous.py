@@ -545,7 +545,7 @@ class Normal(Continuous):
         )
 
     def icdf(value, mu, sigma):
-        res = mu + sigma * -np.sqrt(2.0) * pt.erfcinv(2 * value)
+        res = mu + sigma * -pt.sqrt(2.0) * pt.erfcinv(2 * value)
         res = check_icdf_value(res, value)
         return check_icdf_parameters(
             res,
@@ -2066,7 +2066,7 @@ class SkewStudentT(Continuous):
 
         a_ = (a + 0.5) * pt.log(1 + x / pt.sqrt(a + b + x**2))
         b_ = (b + 0.5) * pt.log(1 - x / pt.sqrt(a + b + x**2))
-        c = (a + b - 1) * pt.log(2) + pt.special.betaln(a, b) + 0.5 * pt.log(a + b)
+        c = (a + b - 1) * pt.log(2.0) + pt.special.betaln(a, b) + 0.5 * pt.log(a + b)
 
         res = a_ + b_ - c - pt.log(sigma)
 
@@ -2385,7 +2385,7 @@ class HalfCauchy(PositiveContinuous):
         return beta
 
     def logp(value, beta):
-        res = pt.log(2) + _logprob_helper(Cauchy.dist(alpha=0, beta=beta), value)
+        res = pt.log(2.0) + _logprob_helper(Cauchy.dist(alpha=0, beta=beta), value)
         res = pt.switch(value >= 0, res, -np.inf)
         return check_parameters(
             res,
@@ -2938,7 +2938,7 @@ class HalfStudentT(PositiveContinuous):
 
     def logp(value, nu, sigma):
         res = (
-            pt.log(2)
+            pt.log(2.0)
             + gammaln((nu + 1.0) / 2.0)
             - gammaln(nu / 2.0)
             - 0.5 * pt.log(nu * np.pi * sigma**2)
@@ -3288,7 +3288,7 @@ class SkewNormal(Continuous):
         tau, _ = get_tau_sigma(sigma=sigma)
 
         res = (
-            pt.log(1 + pt.erf(((value - mu) * pt.sqrt(tau) * alpha) / pt.sqrt(2)))
+            pt.log(1 + pt.erf(((value - mu) * pt.sqrt(tau) * alpha) / pt.sqrt(2.0)))
             + (-tau * (value - mu) ** 2 + pt.log(tau / np.pi / 2.0)) / 2.0
         )
 
@@ -4032,7 +4032,7 @@ class Moyal(Continuous):
         return super().dist([mu, sigma], *args, **kwargs)
 
     def support_point(rv, size, mu, sigma):
-        mean = mu + sigma * (np.euler_gamma + pt.log(2))
+        mean = mu + sigma * (np.euler_gamma + pt.log(2.0))
 
         if not rv_size_is_none(size):
             mean = pt.full(size, mean)

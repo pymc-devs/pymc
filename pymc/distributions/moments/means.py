@@ -314,7 +314,7 @@ def matrix_normal_mean(op, rv, rng, size, mu, rowchol, colchol):
 
 @_mean.register(MoyalRV)
 def moyal_mean(op, rv, rng, size, mu, sigma):
-    return maybe_resize(mu + sigma * (np.euler_gamma + pt.log(2)), size)
+    return maybe_resize(mu + sigma * (np.euler_gamma + pt.log(2.0)), size)
 
 
 @_mean.register(MultinomialRV)
@@ -375,7 +375,7 @@ def rice_mean(op, rv, rng, size, b, sigma):
     b_squared = b**2 / 2
     return maybe_resize(
         sigma
-        * np.sqrt(np.pi / 2)
+        * pt.sqrt(np.pi / 2)
         * ((1 + b_squared) * i0e(b_squared / 2) + b_squared * i1e(b_squared / 2)),
         size,
     )
