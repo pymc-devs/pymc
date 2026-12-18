@@ -5,14 +5,174 @@ This document specifies the planned architecture for refactoring `pymc.sample` a
 - steps, with their states and compiled bundles;
 - initialization strategies;
 - adaptation schedules;
-- samplers, which run the steps;
+- samplers, which run a whole algorithm, and runners, which decide where PyMC's samplers run their chains;
 - the output path to storage and monitors.
 
-It is ordered top down: the implementation plan, what the refactor gains, how `pymc.sample` uses the components, and then each component in turn, from steps down to cross-chain communication and plugins. It ends with the conformance kit, the open questions, and the naming of its two central abstractions.
+It is written for three audiences, and has one part for each:
+
+- **[Part I: Using PyMC](#part-i-using-pymc)** is for people who call `pymc.sample`.
+- **[Part II: Writing a step or a sampler](#part-ii-writing-a-step-or-a-sampler)** is for people who write their own sampling algorithms and want PyMC to run them.
+- **[Part III: Inside PyMC](#part-iii-inside-pymc)** is for PyMC's maintainers: the milestones, and the design of every component.
+
+Each part can be read on its own, so some content appears in more than one, at the depth its readers need. The document ends with the open questions and the naming of its two central abstractions.
 
 **Status:** design draft. All code is pseudocode.
 
-## Overview
+## The three parts
+
+| Part | For | What it covers | Delivered in |
+|---|---|---|---|
+| [I. Using PyMC](#part-i-using-pymc) | people who call `pymc.sample` | the `pymc.sample` signature, with the algorithm and all its settings in `sampler=`; non-blocking sampling; checkpoints, resuming and extending a run; storage and monitoring; setting up a run and starting it separately | M3 (storage and monitors), M4 (the rest), M6 (SMC) |
+| [II. Writing a step or a sampler](#part-ii-writing-a-step-or-a-sampler) | authors of sampling libraries, such as nutpie, numpyro, blackjax and pymc-bart | the `Step` and `Sampler` contracts, entry points, versioning the extension API, the conformance kit | M0 (contracts), M5 (plugins), M8 (guide and pymc-bart) |
+| [III. Inside PyMC](#part-iii-inside-pymc) | PyMC's maintainers | the milestones, and the components: steps and their states, compiled bundles, initialization, adapters and schedules, checkpoints, storage, monitors, samplers and runners, cross-chain communication, SMC | M0–M7 |
+
+The milestones are in [Concrete plan and internal milestones](#concrete-plan-and-internal-milestones), at the start of Part III.
+
+### I. Using PyMC
+
+`pymc.sample` still blocks and returns a `DataTree`, as today. What changes:
+
+- **The algorithm and all its settings go in `sampler=`.** The step, the initialization, with its initial values, and the adaptation schedule belong to the algorithm, so they are its sampler's settings, not `pymc.sample`'s. MCMC with PyMC's steps, SMC and external libraries all take the same form. `pymc.sample` keeps the settings that every algorithm shares, such as `draws`, `chains` and `random_seed`, and the output: storage and monitors.
+- **Sampling can run in the background.** `start_sampling` takes the same arguments and returns a handle at once, with progress, pause, resume, stop, cancel and checkpoint. `sample_async` awaits it.
+- **Runs can be checkpointed, resumed and extended:** after a stop, after a crash, from a returned `DataTree`, and with more draws once a run has finished. PyMC's samplers checkpoint, and so does any library's sampler that implements it.
+- **Storage and monitors are objects**, passed as `storage=` and `monitor=`, instead of `trace`, `idata_kwargs` and `callback`. In a batch job, progress goes to a file.
+- **A run can be set up and started separately.** Setup compiles the model and initializes the chains. What it built can then be inspected, plotted or changed before the run starts, for example nutpie's compiled model.
+
+```python
+dt = pm.sample(1000, chains=4, sampler=pm.StepSampler(step=pm.NUTS(target_accept=0.9)))
+dt = pm.sample(2000, sampler=pm.SMCSampler(kernel=IMH()))
+dt = pm.sample(1000, sampler=NutpieSampler(), storage=ZarrStorage("run.zarr"))
+
+prepared = pm.setup_sampling(1000, sampler="nutpie")          # compiles and initializes; nothing runs yet
+handle = prepared.start()                                     # runs in the background
+dt = handle.result()
+```
+
+Existing code keeps working: the arguments that move are translated, with a deprecation warning, until they are removed.
+
+### II. Writing a step or a sampler
+
+A library provides one of two things, in its own package:
+
+- **A `Step`**: one transition, which PyMC's samplers run with PyMC's initialization, adaptation, checkpoints and worker processes. pymc-bart's tree sampler will be the first (M8).
+- **A `Sampler`**: a whole run, its setup and its loop, such as nutpie's in Rust. It can use PyMC's compilation, initialization, storage and monitors, and it can bring its own instead: nutpie can write to its own storage, and blackjax shows its own progress bar.
+
+It registers them under an entry point, so `pymc.sample(sampler="nutpie")` finds them with no change to PyMC. The contracts are versioned separately from PyMC's releases (`pymc.api.API_VERSION`), and a conformance kit tells authors whether their implementation honours them.
+
+### III. Inside PyMC
+
+Today, the step methods hold their compiled functions and their tuning, `pymc.sample` hard-codes its samplers and storage, and SMC has its own machinery. The refactor splits this into components that each do one thing:
+
+- **Steps** make transitions. Their states hold everything that changes, RNG included, so a run can be checkpointed and resumed bitwise.
+- **Compiled bundles** hold the model's compiled functions, separately from the steps.
+- **Initialization strategies, adapters and schedules** replace the `init=` strings and the adaptation hard-wired into the step methods.
+- **Samplers** run a whole algorithm: PyMC's `StepSampler` runs steps in one canonical loop, and `SMCSampler` runs SMC. **Runners** run their chains, in the calling thread or in worker processes.
+- **Chain recorders** send the draws to storage and the events to monitors, the same way for every sampler.
+- **A `comm`** lets the chains of a population step, such as DE-MC or ChEES, exchange values.
+
+The work is split into milestones, M0 to M8, each of which leaves `main` releasable.
+
+## What we gain
+
+### For users of PyMC
+
+#### Initialization and adaptation that compose and are validated
+
+Today, `init="jitter+adapt_full"` fuses an initialization method and an adaptation scheme into one string, and adaptation is hard-wired inside `BaseHMC.astep` and `QuadPotentialDiagAdapt.update`.
+
+In the new design, initialization strategies, adapters and phases are separate objects. A schedule such as diagonal -> strongly regularized dense -> full dense is just a list of phases. These combinations are rejected before sampling starts whenever:
+
+- an adapter targets a parameter the step doesn't have.
+- an adapter reads a signal the step doesn't emit.
+- adaptation is left running during recorded draws without a validity guarantee.
+
+#### Validated arguments
+
+Each step declares:
+
+- the typed state it carries.
+- the compiled bundle it needs.
+- the parameters it exposes for tuning.
+- the space it works in: transformed or not, gradient-based or not, continuous or discrete.
+
+Steps and samplers take their configuration as typed constructor arguments, and **a setting that the chosen step or sampler can't use raises**. It is never ignored, and never only warned about. Examples: `cores=4` with `InlineRunner` and four chains, `tune=` with `SMCSampler`, which doesn't tune, `backend="jax"` with a sampler that only compiles with numba. A sampler that runs its own warmup doesn't even have a `schedule` setting.
+
+A mismatch is an error at setup, not NaNs or divergences halfway through a run.
+
+#### A `pymc.sample` that stops growing
+
+New functionality arrives as components (`sampler`, `storage`, `monitor`) instead of more keyword arguments. Everything that belongs to the algorithm, such as the step, the initialization and the adaptation schedule, is a setting of its sampler, so a new algorithm brings its settings with it. The existing arguments that a component supersedes are deprecated: during the deprecation period they are translated into components with a warning naming the replacement, and then they are removed. What stays is a small set of settings that every algorithm shares, such as `draws`, `chains` and `random_seed`.
+
+#### SMC like any other sampler
+
+SMC becomes a sampler of its own, `SMCSampler`, passed as `sampler=` like PyMC's MCMC or an external library's. It shares PyMC's worker processes, storage, monitors and checkpoints, so SMC runs can be stopped and resumed. `sample_smc` becomes a wrapper around it.
+
+#### Non-blocking sampling, with `pymc.sample` still blocking
+
+`pymc.sample` keeps its current behaviour: it blocks until sampling finishes and returns the same kind of result as today, a `DataTree`.
+
+The non-blocking alternative is `start_sampling`. It takes the same arguments and immediately returns a `RunHandle`, which offers progress, pause, resume, graceful stop, cancel and checkpoint. `sample_async` awaits the same handle.
+
+One handle type covers both PyMC's samplers and external ones, and each sampler declares which controls it supports.
+
+#### Better monitoring, and resumable sampling
+
+Step states are explicit, serializable and self-contained, RNG included. Every storage persists them, so a run can be resumed later: after a deliberate stop, from a returned `DataTree`, or after a crash, from the last checkpoint in durable storage.
+
+Monitors receive typed events and declared statistics instead of per-step callbacks. Progress display and logging become pluggable, and stopping early, for example at an ESS target, is a stop condition of the schedule. In a non-interactive session, such as a batch job, the default monitor writes progress to a file instead of drawing a progress bar nobody sees.
+
+### For authors of steps and samplers
+
+#### An extension path that needs no change to PyMC
+
+A developer can write any of these in their own package:
+
+- a `Step`: one transition, which PyMC's samplers run;
+- an `Adapter`: a way of tuning a step's parameters during warmup, for the package's own steps or for PyMC's, such as a new mass-matrix adaptation for NUTS;
+- a `Sampler`: the setup and the whole loop of a run, such as an external library's. It can use PyMC's compilation, initialization, storage and monitors, where it doesn't bring its own.
+
+They declare an entry point in their own package like:
+
+```toml
+[project.entry-points."pymc.samplers"]
+my_package = "my_package.pymc_adapter:MyPackageSampler"
+
+[project.entry-points."pymc.steps"]
+my_package-step = "my_package.pymc_adapter:MyPackageStep"
+
+[project.entry-points."pymc.adapters"]
+my_package-adapter = "my_package.pymc_adapter:MyPackageAdapter"
+```
+
+and `pymc.sample(..., sampler="my_package")` runs it.
+
+Steps and adapters are passed as objects, as in `StepSampler(step=MyPackageStep(), schedule=...)` with `MyPackageAdapter()` in one of the schedule's phases, so using them needs no entry point. Their entry points let PyMC find their classes by name when it resumes a run that used them (see [Serialization, checkpoints and resume](#serialization-checkpoints-and-resume)).
+
+As a result:
+
+- PyMC no longer hard-codes `nuts_sampler: Literal["pymc", "nutpie", "numpyro", "blackjax"]`.
+- Integration code stops accumulating in `pymc/sampling/mcmc.py`.
+- A conformance kit tells authors whether their implementation honours the contracts.
+
+This gives us something completely new: **a way for the community to build their own PyMC sampling extensions, and use our models without having to write any translation code**. It's almost as numpy's array interface that lets other libraries define their concrete backends.
+
+### Inside PyMC
+
+#### Cross-chain methods as first-class citizens
+
+ChEES-style pooled adaptation, ensemble samplers and tempering share one population contract with explicit collective communication. This replaces the $O(\text{chains}^2)$ broadcast in `PopulationStepper`. SMC becomes a sampler of its own, `SMCSampler`, which shares PyMC's runners, storage, monitors and checkpoints. This replaces `pymc.smc`'s separate machinery, and makes SMC runs resumable.
+
+### Out of scope for now
+
+- Thread-based samplers. v1 parallelism is process-based; see [Threads: not supported in v1](#threads-not-supported-in-v1).
+- Compound steps that mix chain-level and population-level steps.
+- Loops lowered to JAX or numba. The design leaves room for them; see [Lowering the loop to an accelerated language](#lowering-the-loop-to-an-accelerated-language-future).
+- Splitting one SMC run's particles across workers. `SMCSampler` runs each chain in one process, as today; see [SMC](#smc).
+- blackjax's kernels as `Step`s. In v1, `BlackjaxSampler` runs its whole loop, as `nuts_sampler="blackjax"` does today. Its kernels could later run as steps, in a step sampler that loops in JAX; see [Plugins](#what-an-external-library-provides).
+- Steps that change the model during a run. The contracts don't rule them out; see [Models that change during a run](#models-that-change-during-a-run).
+- **Automatic, model-tuned step assignment.** This would be an expert system that recognizes patterns in a model (conjugate priors, rewritable structure, blocks with a specialized Gibbs update) and builds a step tuned to that model. Users compose steps by hand, as they do today. Such a system would sit where `assign_steps` sits and return an ordinary `CompoundStep`, so nothing downstream would change.
+
+## Background
 
 ### Discussed in person
 
@@ -122,7 +282,7 @@ pm.sample(monitor="progressbar" | MonitorProtcol):
 - I suppose, that `pymc.sample` will still have to create a default `Storage` when the user provides none.
 - Add a `Monitor` protocol that can be used as the progress monitor. This could be the progress bar that we have or something else.
 
-## High level overview of my proposal
+### High level overview of my proposal
 
 I want to try and tackle all of these points and in order to do so, I tried to go into the potential consequences for different implementation choices.
 
@@ -136,19 +296,1000 @@ I want to try and tackle all of these points and in order to do so, I tried to g
 - **Storage**: Still need to plan their API better, but they should expose some methods to be able to work in tandem with the new `Sampler` objects. The requirement is that all `Storage` objects should be capable of storing some representation of the `Sampler`'s `State` object so that resuming sampling is possible.
 - **Monitor**: Still need to plan their API better, but they should expose some methods to be able to work in tandem with the new `Sampler` objects. The requirement is that there needs to be at least one monitor that can work in non-interactive systems.
 
+# Part I: Using PyMC
+
+This part is for people who call `pymc.sample`. It describes what they write, what changes from today, and what they can do that they can't today: run in the background, checkpoint, resume and extend runs, choose storage and monitors, and set up a run before starting it. The design of each component is in [Part III](#part-iii-inside-pymc), and this part links to it.
+
+The examples call the returned `DataTree` `dt`, as ArviZ 1.0's migration guide does, rather than `idata`, which named an `InferenceData`.
+
+## `pymc.sample`
+
+### Backwards compatibility
+
+**What stays the same**
+
+- **`pymc.sample` is blocking and synchronous.** It returns when sampling has finished, with no event loop or handle involved, and Ctrl+C stops the run as it does today.
+- **It returns the same kind of result as today:** a `DataTree`, the storage's `result()`. A storage passed as `storage=` is filled in place, so a user who wants the storage object keeps a reference to it (see [Storage](#storage)). Every storage subclasses one `Storage` base class and meets one contract, so code that consumes the result doesn't depend on which storage produced it.
+
+**What changes**
+
+- **Arguments that a component supersedes are deprecated.** Examples: `nuts_sampler` (now `sampler`), `trace` and `idata_kwargs` (now `storage`), `callback` (now `monitor`), the algorithm's `step`, `init` and `initvals` (now settings of the sampler, `StepSampler(step=..., init=..., initvals=...)`), and step keyword arguments such as `target_accept` (now the step's constructor). [What happens to each existing argument](#what-happens-to-each-existing-argument) lists them all.
+- **During the deprecation period**, one translation function turns them into components and emits a `FutureWarning` naming the replacement. After that they are removed.
+- **`return_inferencedata=False` and `MultiTrace` go away** together with the arguments that select them.
+
+**What is checked**
+
+- **Adding the new names can't break existing code.** Today an unrecognised keyword ends up in `step_kwargs`, and `assign_step_methods` raises `ValueError` for it (`pymc/sampling/mcmc.py:239-250`). So no working code passes any of the new names.
+- **Disagreement is an error.** Passing an argument together with the component that supersedes it fails when they disagree, for example `cores=4` with `sampler=StepSampler(runner=ProcessRunner(cores=2))`. Passing a deprecated `step=`, `init=` or `initvals=` together with `sampler=` also raises.
+- **A setting the chosen step or sampler can't use raises** (see [Validated arguments](#validated-arguments)). The translation function decides once which component each setting goes to. Each sampler declares which arguments it uses (`accepts`), and `start_sampling` rejects the rest before setup (see [The sampler contract](#the-sampler-contract)).
+
+### Signature
+
+```python
+def sample(
+    draws: int = 1000,
+    *,
+    tune: int | None = None,                   # None → each step's default, as today
+    chains: int | None = None,
+    cores: int | None = None,                  # the most chains run at once; chooses PyMC's runner
+    random_seed: RandomState = None,
+    progressbar: bool | ProgressBarOptions = True,   # shorthand for the default monitors
+    model: Model | None = None,
+    sampler: Sampler | str | None = None,      # the algorithm, with all its settings; None → StepSampler()
+    storage: Storage | None = None,
+    monitor: Monitor | Sequence[Monitor] | None = None,
+    model_transform: Callable[[Model], Model] | None = None,
+    backend: str | None = None,                # PyTensor backend of the compiled bundle
+    compile_kwargs: dict | None = None,
+    **deprecated,                              # superseded arguments, such as step, init and initvals:
+                                               # translated with a FutureWarning; any other name raises TypeError
+) -> DataTree:                                 # storage.result()
+    return start_sampling(...same arguments...).result()     # blocks; re-raises errors; Ctrl+C → stop()
+
+
+def start_sampling(...same arguments...) -> RunHandle:          # the non-blocking alternative
+    return setup_sampling(...same arguments...).start()
+
+
+def setup_sampling(...same arguments...) -> PreparedRun:        # setup only; see "Setting up and starting separately"
+    ...
+
+
+async def sample_async(...same arguments...) -> DataTree:
+    return await start_sampling(...same arguments...).wait_async()
+```
+
+- **`sample` is exactly `start_sampling(...).result()`.** There is one implementation, so the blocking and non-blocking paths can't drift apart.
+- **`draws` and `tune` only feed the default schedule, `default_schedule(step, tune, draws)`.** `tune=None` resolves to the step's `default_tune`. A compound step takes the largest of its blocks', as `get_default_tune_steps` does today (`pymc/sampling/mcmc.py:128`).
+- **`sampler=None` is `StepSampler()`:** `assign_steps` chooses the steps, and each step's default initialization and schedule apply, as today. Everything that configures the algorithm is a setting of its sampler (see [Configuring the algorithm](#configuring-the-algorithm-sampler)).
+- **Settings that only feed the default schedule can't be combined with an explicit one.** Passing `draws` or `tune` together with a sampler that has an explicit `schedule` is an error. So is a schedule together with a step that sets an adaptation setting, such as `StepSampler(step=pm.NUTS(target_accept=0.9), schedule=...)` (see [Steps](#the-contract)). They are never silently ignored.
+- **`backend` and `compile_kwargs` become compile options once**, through `resolve_backend_compile_kwargs` (`pymc/pytensorf.py:918`) as today, and go to `Bundle.build`. An external sampler that compiles the model itself declares which backends it accepts, and raises for any other.
+- **`cores` stays.** It is the most chains that run at once. When PyMC's sampler has no runner, `cores` chooses one as today: `ProcessRunner` when `cores > 1` and `chains > 1`, otherwise `InlineRunner` (see [PyMC's samplers and runners in v1](#pymcs-samplers-and-runners-in-v1)). A library's sampler must accept it, or it raises.
+- **`progressbar` is kept as a shorthand** for the default monitors, because nearly every call uses it. Whether it stays permanently is an open question.
+
+### Configuring the algorithm: `sampler=`
+
+`sampler=` takes the algorithm, with every setting that belongs to it. `pymc.sample` keeps the settings that every algorithm shares.
+
+| Sampler | Its settings | Example |
+|---|---|---|
+| `StepSampler`: MCMC with PyMC's steps, and the default | the step, the initialization, with its initial values, the adaptation schedule, and the runner | `StepSampler(step=pm.NUTS(target_accept=0.9), init=SupportPoint(jitter=True) >> ADVI())` |
+| `SMCSampler` | the mutation kernel, the threshold, the most stages, the starting populations, and the runner | `SMCSampler(kernel=MH(), threshold=0.6)` |
+| a library's sampler | the library's own, named as the library names them | `NutpieSampler(low_rank_mass_matrix=True)`, or `"nutpie"` for its defaults |
+
+```python
+# Today's defaults: assign_steps chooses the steps; each step's default initialization and schedule
+dt = pm.sample(1000, tune=1000, chains=4)              # sampler=None → StepSampler()
+
+# A step with its own settings
+dt = pm.sample(1000, sampler=pm.StepSampler(step=pm.NUTS(target_accept=0.9)))
+
+# An initialization pipeline: the support point with initial values, jittered, then ADVI
+dt = pm.sample(
+    1000,
+    sampler=pm.StepSampler(
+        init=SupportPoint(initvals={"sigma": 1.0}, jitter=True) >> ADVI(n=50_000),
+    ),
+)
+
+# A compound step, with an adaptation schedule of its own (see "Phases and schedules")
+dt = pm.sample(sampler=pm.StepSampler(step=CompoundStep((nuts, mh)), schedule=schedule))
+
+# Where the chains run: chosen from cores and chains, as today, unless a runner is given
+dt = pm.sample(1000, chains=8, sampler=pm.StepSampler(runner=ProcessRunner(cores=4, mp_ctx="spawn")))
+
+# SMC takes the same form
+dt = pm.sample(2000, chains=4, sampler=pm.SMCSampler(kernel=IMH(), threshold=0.5))
+
+# A library's sampler: import it from the library, or look its class up by name
+from nutpie.pymc_adapter import NutpieSampler      # wherever nutpie puts it; or
+NutpieSampler = pm.get_sampler("nutpie")           # the class nutpie's entry point names
+dt = pm.sample(1000, sampler=NutpieSampler(low_rank_mass_matrix=True))
+
+# By name, with its default settings: "pymc", "smc", or an installed library's sampler
+dt = pm.sample(1000, sampler="nutpie")
+dt = pm.sample(2000, sampler="smc")
+```
+
+- **A sampler is an immutable configuration.** Building one compiles nothing. Its `setup` does that, with the model, when the run is set up (see [Setting up and starting separately](#setting-up-and-starting-separately)).
+- **A name stands for a sampler with its default settings.** `"pymc"` is `StepSampler()`, `"smc"` is `SMCSampler()`, and a library's name, such as `"nutpie"`, is its sampler built without arguments, found through its entry point (see [Entry points](#entry-points-plugging-in-without-changing-pymc)). `pm.list_samplers()` lists the names.
+- **To change a setting, users build the sampler.** They import its class from the library that provides it, or get the class by name with `pm.get_sampler("nutpie")`, under the same security rules as `sampler="nutpie"`. So they don't need to know which module it is in. There is no argument for a named sampler's settings, as `nuts_sampler_kwargs` is today: a dict of settings is what `sampler=` replaces, because nothing checks it until the library reads it. A constructor checks its settings, so a misspelled one raises a `TypeError` at once.
+- **Initial values are a setting of the initialization's root**, `SupportPoint(initvals=...)`, so `init` is the one setting for where the chains start. A pipeline without a root gets `SupportPoint()`, without initial values, put in front. To keep a step's default initialization and add initial values, users write its root with them: for NUTS, `SupportPoint(initvals=..., jitter=True)`. `step.default_init()` shows what the default is.
+- **`draws` and `tune` stay `pymc.sample`'s**, because every MCMC algorithm takes them, PyMC's and the libraries'. They feed the default schedule, so passing them together with an explicit `schedule` raises: the schedule sets the length of every phase.
+- **`cores` stays too.** Without a runner, it chooses where `StepSampler` and `SMCSampler` run their chains, as today: in worker processes when `cores > 1` and `chains > 1`, otherwise in the calling thread. A library's sampler that runs chains in parallel takes it as well.
+- **A setting the chosen algorithm can't use can't be passed.** `SMCSampler` has no `schedule` setting, and nutpie's sampler has no `step`. `pymc.sample(tune=500, sampler=SMCSampler())` raises, because SMC doesn't tune (see [The sampler contract](#the-sampler-contract)).
+- **The deprecated forms keep working for a while.** `pymc.sample(step=..., init=..., initvals=...)` builds `StepSampler(step=..., init=...)` with a `FutureWarning`, with the initial values on the root of the initialization that the call would have used. Passing them together with `sampler=` raises (see [What happens to each existing argument](#what-happens-to-each-existing-argument)).
+- **SMC no longer needs an entry point of its own.** `sample_smc` becomes a wrapper around `pymc.sample(sampler=SMCSampler(...))` (see [SMC](#smc)).
+- **The public names are open.** `StepSampler`, `SMCSampler`, `InlineRunner`, `ProcessRunner` and `get_sampler` are names in the code. Shorter ones for users, such as `pm.MCMC(...)`, `pm.SMC(...)` or the meeting notes' `pm.nuts(target_accept=0.9)`, are an open question (see [Open questions](#open-questions)).
+
+### What happens to each existing argument
+
+| Existing argument | Status | Becomes |
+|---|---|---|
+| `draws`, `tune` | kept | the default schedule, `default_schedule(step, tune, draws)`; a library's sampler takes them too |
+| `chains`, `random_seed`, `model`, `backend`, `compile_kwargs` | kept | settings shared by every step and sampler |
+| `sampler` | new | the algorithm, with all its settings: `StepSampler(...)`, the default; `SMCSampler(...)`; a library's sampler, as an instance or by name |
+| `step` | deprecated | the sampler's: `StepSampler(step=...)`; legacy `BlockedStep`s are wrapped in `LegacyStep` |
+| `initvals` | deprecated | the root of the sampler's initialization: `StepSampler(init=SupportPoint(initvals=...))`. They go on the root of the initialization that the call would have used, the `init` string's or the step's default, so the starting points are today's. With `nuts_sampler=`, on the root of the library sampler's `init` |
+| `cores` | kept | the most chains run at once. When PyMC's sampler has no runner, it chooses one as today: `ProcessRunner` when `cores > 1` and `chains > 1`, otherwise `InlineRunner`. A library's sampler must accept it, or it raises |
+| `progressbar` | kept, as a shorthand | shapes the default monitors: `False` leaves out the progress bar or file, and a string such as `"combined"` configures the bar (see [Monitors](#monitors)) |
+| `init` | deprecated | the sampler's: `StepSampler(init=...)`, an `InitStrategy` or a pipeline of them; a string becomes an initialization plus NUTS's `mass_matrix_adapter` (table below) |
+| `**kwargs` for steps (`target_accept`, `nuts={...}`) | deprecated | the step's constructor: `StepSampler(step=pm.NUTS(target_accept=0.9))` |
+| `n_init`, `jitter_max_retries` | deprecated | the init stages' arguments: `ADVI(n=...)`, `SupportPoint(jitter=True, max_retries=...)` |
+| `nuts_sampler`, `nuts_sampler_kwargs` | deprecated | `sampler="nutpie"`, or another library's name; the adapter turns `nuts_sampler_kwargs` into its sampler's arguments (`NutpieSampler(...)`, `BlackjaxSampler(...)`) |
+| `mp_ctx`, `blas_cores` | deprecated | the runner's: `StepSampler(runner=ProcessRunner(mp_ctx=..., blas_cores=...))` |
+| `progressbar_theme`, `quiet`, `callback` | deprecated | monitors: `ProgressBarMonitor(theme=...)`; `quiet=True` leaves out `LogMonitor`; `CallbackMonitor(fn)` |
+| `compute_convergence_checks` | deprecated | whether the run report includes convergence checks (`RunReport.convergence`) |
+| `trace`, `var_names`, `discard_tuned_samples`, `keep_warning_stat`, `idata_kwargs` | deprecated | the storage: `ZarrStorage(...)` in place of `trace=ZarrTrace(...)`, otherwise `DataTreeStorage(var_names=..., ...)` |
+| `return_inferencedata` | deprecated, then removed along with `MultiTrace` | — |
+
+The translation has a few known pitfalls, each of which gets its own test: array-like `random_seed` values, `tune=None` resolving to each step's default, and forwarding `backend` to external samplers.
+
+`schedule=` was never released, so it is only a setting of the sampler, `StepSampler(schedule=...)`, with no deprecated form.
+
+**`initvals` without `init` needs the step**, because the initial values go on the root of the step's default initialization. So when no step was passed either, the translation asks `StepSampler.default_step(model)` for it, as setup would, and passes it to the sampler as `step=`.
+
+Our implementation plan's second internal milestone, [M2](#concrete-plan-and-internal-milestones), ports NUTS and HMC as stateless steps, moves their adaptation out of `QuadPotential*` into adapters such as `DualAveraging` and `WindowedDiag`, and adds the initialization strategies. It is optional. With it, each deprecated `init` string becomes an initialization and a value for NUTS's `mass_matrix_adapter` adaptation setting, as in the table below. NUTS's default schedule always also has `DualAveraging` for the step size. The adapters are shown without their bindings, which come from the presets in `hmc` (see [Adapters](#adapters)). Without M2, the strings keep going through today's `init_nuts` until they are removed.
+
+| `init=` today | Initialization | NUTS's `mass_matrix_adapter` |
+|---|---|---|
+| `"adapt_diag"` | `SupportPoint()` | `WindowedDiag()` (today's foreground/background window scheme) |
+| `"jitter+adapt_diag"` (`"auto"`) | `SupportPoint(jitter=True)` | `WindowedDiag()` |
+| `"jitter+adapt_diag_grad"` | `SupportPoint(jitter=True)` | `WindowedDiagGrad()` (today's `QuadPotentialDiagAdaptExp`) |
+| `"advi+adapt_diag"` | `SupportPoint() >> ADVI(n=200_000)` | `WindowedDiag(from_approx=True)`, seeded from the ADVI approximation |
+| `"advi"`, `"advi_map"` | `SupportPoint() >> ADVI()`, `SupportPoint() >> MAP() >> ADVI()` | `False`: a fixed diagonal inverse mass matrix from the initialization result |
+| `"map"`, `"jitter+map"` | `SupportPoint() >> MAP()`, `SupportPoint(jitter=True) >> MAP()` | `False`: a fixed dense one, the inverse of the Hessian at the MAP |
+| `"adapt_full"`, `"jitter+adapt_full"` | `SupportPoint()`, `SupportPoint(jitter=True)` | `WindowedFull()` |
+
+These reproduce today's starting points, with one deliberate difference. Today's ADVI-based inits ignore `initvals`: `pm.fit` starts from the model's default initial point (`pymc/variational/opvi.py:777`), and the starting points computed before it are discarded. In the new pipelines ADVI starts from the root, so it uses the root's initial values when they are given.
+
+### Setting up and starting separately
+
+A run has two stages: setup compiles the model and initializes the chains, and start runs them. `start_sampling` does both, but a user can also do them one at a time, and look at what setup built before anything runs. This matters most for samplers whose setup builds something worth inspecting. For example, nutpie's developers want users to inspect its compiled model, plot it, and change it, before the run starts.
+
+```python
+def setup_sampling(...same arguments as start_sampling...) -> PreparedRun: ...
+
+
+@dataclass(frozen=True)
+class PreparedRun(Generic[SpecT]):
+    sampler: Sampler[SpecT, Any]                 # with its runner chosen
+    spec: SpecT                                  # what setup built: the bundle, the starting points, ...
+    storage: Storage                             # storage=, else the default
+    monitor: Monitor                             # monitor=, else the defaults that progressbar shapes
+    resumed: bool = False                        # the storage already holds this run
+
+    def replace(self, **changes) -> "PreparedRun[SpecT]": ...
+    def start(self) -> RunHandle: ...            # storage.begin, then sampler.start
+```
+
+```python
+prepared = pm.setup_sampling(1000, chains=4, sampler=NutpieSampler())   # compiles and initializes; nothing runs
+
+prepared.spec.init_result.positions          # each chain's starting point
+prepared.spec.compiled                       # nutpie's compiled model, to inspect or plot
+
+# Change what setup built, through the methods the sampler's spec offers
+prepared = prepared.replace(spec=prepared.spec.with_transform_adapt(...))
+
+handle = prepared.start()                    # storage.begin, then sampler.start
+dt = handle.result()
+```
+
+- **`start_sampling(...)` is `setup_sampling(...).start()`**, and `pymc.sample` is `start_sampling(...).result()`. So there is one implementation, and the three can't drift apart.
+- **Setup does everything slow:** validation, compilation, initialization, ADVI or Pathfinder included, and the starting states. So `start` returns at once.
+- **Storage begins at `start`, not at setup.** So the spec that storage records is the one that runs, after any change, and a prepared run that is never started leaves nothing in storage.
+- **PyMC doesn't validate a changed spec again.** The spec is the sampler's. A sampler whose spec users may change offers methods that keep it valid, as nutpie's `with_*` methods do for its compiled model. Replacing a field by hand isn't checked.
+- **A prepared run starts once.** A second `start` raises, because its storage already holds the run. Another run needs another `setup_sampling`.
+- **On a storage that already holds a run**, `setup_sampling` resumes it, as `start_sampling` does: the spec is rebuilt from the run's record and checkpoints, and `start` doesn't call `begin`.
+- **The names `setup_sampling` and `PreparedRun` are open**, with the others in [Open questions](#open-questions).
+
+### Blocking, non-blocking and resuming
+
+```python
+# As today: blocks until done and returns a DataTree
+dt = pm.sample(1000, tune=1000, chains=4, sampler=pm.StepSampler(step=pm.NUTS(target_accept=0.9)))
+
+# The non-blocking alternative: same arguments, returns immediately
+handle = pm.start_sampling(1000, chains=4, storage=ZarrStorage("run.zarr", checkpoint_every=100))
+handle.progress()        # per chain: iteration, phase, selected stats
+handle.pause(); handle.resume()
+handle.stop()            # graceful: stops at a consistent point, keeps draws, saves states
+dt = handle.result()  # blocks; re-raises worker errors
+
+# From a coroutine, e.g. in a Jupyter cell or a web server
+dt = await pm.sample_async(1000, chains=4)
+
+# Later, possibly in a new Python process, even after a crash: continue from the last checkpoint
+dt = pm.sample(storage=ZarrStorage("run.zarr"))
+
+# The returned DataTree carries the sampler state too, so a stopped run continues from its result,
+# also after it was saved to disk and loaded again
+dt = pm.sample(storage=DataTreeStorage.from_datatree(dt))
+
+# A finished run that needs more draws: every chain continues from its end
+dt = pm.extend(ZarrStorage("run.zarr"), draws=1000)
+```
+
+### Extending a finished run
+
+A finished run can go on with more draws, for example when its ESS turns out too low. `extend` reopens the run, appends phases to its schedule, and continues every chain from where it ended:
+
+```python
+def start_extending(
+    storage: Storage,
+    draws: int | None = None,                    # one sampling phase of this many draws...
+    *,
+    schedule: Schedule | None = None,            # ...or these phases; exactly one of the two
+    model: Model | None = None,
+    sampler: Sampler | None = None,              # a configured instance of the recorded sampler
+    monitor: Monitor | Sequence[Monitor] | None = None,
+    progressbar: bool | ProgressBarOptions = True,
+) -> RunHandle:
+    model = modelcontext(model)
+    stored = storage.reopen()                    # a finished run only; takes the lock
+    sampler = resolve_sampler(sampler or stored.run.sampler_name)   # an instance must have the recorded name
+    checkpoint = stored.decode(sampler.checkpoint_codec)
+    spec = sampler.resume(model, checkpoint)     # rebuilds the bundle; checks its fingerprint
+    sampler = sampler.for_run(None, spec.chains) # the instance's runner, else one chosen as today
+    phases = schedule if schedule is not None else [
+        Phase(next_extension_name(spec.schedule), (), Iterations(draws), warmup=False)   # "extend-1", "extend-2", ...
+    ]
+    spec = sampler.extend(spec, phases)          # checks the phases and appends them
+    storage.extend(spec, run_record(sampler, spec))
+    monitor = monitor if monitor is not None else default_monitors(progressbar, storage)
+    return sampler.start(spec, storage, monitor)
+
+
+def extend(...same arguments...) -> DataTree:
+    return start_extending(...same arguments...).result()
+```
+
+- **The step, the initialization and the seeds come from the run record**, so `extend` takes none of them. `sampler=` lets the user pass a configured instance of the sampler the run recorded, such as `StepSampler(runner=ProcessRunner(cores=8))`, to run it elsewhere. It raises if the instance sets a setting of the algorithm, such as a step, because the run record holds those.
+- **The appended phases are sampling phases.** In v1, every appended phase has `warmup=False`, so the posterior stays contiguous. They pass the same checks as any schedule, with the run's `InitResult` for an adapter that needs an approximation (see [Validation](#validation)). Their names must be new.
+- **Every chain continues from its end.**
+  - An `"end"` checkpoint means the chain is done only at the schedule's last phase. Once phases are appended, it reads as the end of its phase, so `run_chain` goes on with the first appended phase.
+  - Every sampler's `resume` applies this rule. So a crash during an extended run resumes as usual, because `resume` reads the extended schedule from the run record.
+- **The draws are the ones a longer run would have produced.** Each chain's RNG is in its state, and its end checkpoint holds the state its last phase ended with. So extending a run by 1,000 draws gives the same draws as a run whose schedule had the extra phase from the start.
+- **Which runs can be extended:**
+  - Every chain ended its schedule, so the status is `"finished"`. A stopped run is resumed instead (see [Blocking, non-blocking and resuming](#blocking-non-blocking-and-resuming)).
+  - The sampler implements `extend`, and so `resume` and a `checkpoint_codec`. PyMC's step samplers do; `SMCSampler` doesn't (see [SMC](#smc)).
+  - The step is `extendable`. A chain's end checkpoint holds `step.finalize(state)`, which is the state itself for most steps. A step whose `finalize` changes the state sets `extendable = False`. A chain whose step `is_finished` also can't go on.
+- **Storage grows between runs, never during one.** `reopen` takes the lock and raises unless the run is finished. `extend` rewrites the run record with the extended schedule, grows each chain's arrays by the appended phases' bounds, and marks the run `"running"`. Both run in the calling process before any chain starts. The appended draws continue the `draw` dimension.
+- **The report is replaced at the end.** `finalize` stores a new `RunReport`: its draws per phase include the appended phases, its sampling time adds up both runs, and its convergence checks cover every draw.
+
+## The run handle
+
+`Sampler.start` returns a `RunHandle` at once. A sampler with worker processes, threads or a device of its own runs in the background from then on. One that runs its chains in the calling thread, such as `StepSampler` on `InlineRunner`, runs while `result()` or `wait_async()` drives it (see [How `InlineRunner` runs](#pymcs-samplers-and-runners-in-v1)). The handle is the user's view of the run: its status, its progress, the controls, and its result. `pymc.sample` is `start_sampling(...).result()`, so most users never see the handle.
+
+```python
+RunStatus = Literal["pending", "running", "paused", "stopping",
+                    "finished", "stopped", "cancelled", "failed"]
+
+
+class RunHandle(ABC):                    # each sampler, or PyMC's helper for external runs, subclasses it
+    @property
+    @abstractmethod
+    def status(self) -> RunStatus: ...
+    @property
+    @abstractmethod
+    def capabilities(self) -> SamplerCapabilities: ...
+
+    # Controls; by default each raises UnsupportedControl. A handle overrides those its
+    # sampler's capabilities.controls lists
+    def pause(self) -> None: ...
+    def resume(self) -> None: ...
+    def stop(self) -> None: ...          # checkpoints every chain, then ends the run: resumable
+    def cancel(self) -> None: ...        # ends the run at once; a resume starts from the last checkpoint
+    def checkpoint(self, timeout: float | None = None) -> None: ...   # returns once every chain saved one
+
+    # Watching the run
+    def progress(self) -> Mapping[int, ProgressEvent]: ...   # each chain's latest
+    def add_done_callback(self, fn: Callable[["RunHandle"], None]) -> None: ...
+
+    # The result
+    def result(self, timeout: float | None = None) -> DataTree: ...   # waits until the run is done
+    async def wait_async(self) -> DataTree: ...                         # the same, for asyncio code
+
+    # Scoping the run to a with block
+    def __enter__(self) -> Self: ...
+    def __exit__(self, *exc) -> None: ...   # ends a run still going and waits for it; never raises over exc
+```
+
+**The status.**
+
+- `"pending"`: `start` has returned, and the chains haven't started yet, for example while worker processes start, or, for an inline run, until `result()` or `wait_async()` drives it.
+- `"running"` and `"paused"`, back and forth through `pause` and `resume`.
+- `"stopping"`: `stop` was called, and the chains are saving their checkpoints.
+- **The final statuses**, the same as the run report's: `"finished"` when every chain has ended its schedule, `"stopped"`, `"cancelled"`, and `"failed"` when a chain, the sampler or the storage raised.
+
+**A run is done once its status is final.** By then everything has been released: the worker processes have exited, storage is finalized and its lock released, and the monitor has received `on_finish`. Nothing needs closing afterwards. The handle stays usable for reading the status, the progress and the result.
+
+**The controls** act at each chain's next control point (see [Driving the loop](#driving-the-loop)).
+
+- `pause`, `resume`, `stop` and `cancel` return at once, and the status shows when they have taken effect. `result` waits for a stopped or cancelled run to end.
+- `checkpoint` returns once every chain has saved its checkpoint, so the caller knows what a resume would recover. It raises `TimeoutError` after `timeout` seconds, and the checkpoints are still saved.
+- On a run that is done, the controls do nothing.
+
+**`progress()`** returns each chain's latest `ProgressEvent`, the event monitors receive (see [Monitors](#monitors)): the chain's phase, its iterations in the phase, the time spent in it, and its monitored stats. The sampler keeps these up to date in the calling process, so the call is cheap and doesn't wait for the chains. It is for code that polls instead of registering a monitor, such as a dashboard or a notebook cell. A chain that hasn't started yet is missing from it.
+
+**`add_done_callback(fn)`** calls `fn(handle)` once the run is done: after `storage.finalize` and `monitor.on_finish`, so `fn` can call `handle.result()` without waiting.
+
+- `fn` runs in the thread that ended the run, such as `ProcessRunner`'s controller thread, so it should return quickly.
+- On a run that is already done, `fn` is called at once, in the caller's thread, as with `concurrent.futures.Future.add_done_callback`.
+- An exception raised by `fn` is logged and ignored.
+
+**`result(timeout=None)`** waits until the run is done and returns the storage's `result()`.
+
+- After `"finished"`, `"stopped"` or `"cancelled"`, it returns the `DataTree` with every draw stored. A stopped run can be resumed from it (see [Blocking, non-blocking and resuming](#blocking-non-blocking-and-resuming)).
+- After `"failed"`, it re-raises the error, with the traceback from the worker. The draws stored before the failure stay in storage, and `storage.result()` returns them.
+- After `timeout` seconds, it raises `TimeoutError`, and the run goes on.
+- **Ctrl+C while it waits calls `stop()`, and a second Ctrl+C calls `cancel()`.** Because `pymc.sample` is `start_sampling(...).result()`, this is how a blocking `pymc.sample` handles Ctrl+C.
+
+**`wait_async()`** is `result()` for asyncio code. `dt = await handle.wait_async()` waits without blocking the event loop, so a Jupyter cell, a web server or a GUI stays responsive during the run.
+
+- The handle holds a `concurrent.futures.Future` that is completed when the run is done. `wait_async` wraps it with `asyncio.wrap_future`, so it can be awaited from any running event loop, Jupyter's included. For an inline run, it awaits the task that drives the run instead (see [How `InlineRunner` runs](#pymcs-samplers-and-runners-in-v1)).
+- Cancelling the task that awaits doesn't end the run. `stop` and `cancel` do.
+- `sample_async(...)` is `await start_sampling(...).wait_async()`.
+
+**A `with` block bounds the run.** Leaving the block stops a run that is still going, and waits until it has stopped:
+
+```python
+with pm.start_sampling(draws=2000, storage=ZarrStorage("run.zarr")) as handle:
+    show_dashboard(handle)       # if this raises, the run is stopped and checkpointed
+    dt = handle.result()
+```
+
+Without it, an exception raised between `start_sampling` and `result` would leave worker processes sampling in the background until the interpreter exits. The block stops the run rather than cancelling it, so the draws are kept and the run can be resumed. Leaving the block after the run is done does nothing.
+
+- **`stop()` and `cancel()` return at once, so `__exit__` waits** until the status is final. When the block exits, the workers have exited and storage is finalized, as after `result()`.
+- **A run that can't be stopped is cancelled**, when its sampler supports `cancel` but not `stop`, such as nutpie, which keeps no checkpoints. A run that supports neither is left to finish: `__exit__` warns, and returns without waiting.
+- **`__exit__` never hides an exception from the block.** It returns `None`, so the exception propagates. An error while ending the run is logged, and raised only when the block itself raised nothing.
+
+**Threads and Pyodide.**
+
+- The handle is synchronous and thread-safe: any thread can call it.
+- **Pyodide** has neither threads nor processes, so its runs are inline.
+  - `pymc.sample` still works: `result()` drives the run to the end, without yielding to the browser.
+  - `sample_async` drives it as an asyncio task on the browser's event loop, which yields between chunks. So the page or the notebook keeps running, and the controls stay reachable.
+
+## Storage and monitors, from the user's side
+
+Where the draws go and how progress is shown are objects passed to `pymc.sample`, instead of today's `trace`, `idata_kwargs`, `callback` and `progressbar_theme`.
+
+```python
+dt = pm.sample(
+    1000,
+    storage=ZarrStorage("run.zarr", checkpoint_every=100),   # on disk, as it runs; resumable after a crash
+    monitor=[ProgressBarMonitor(), CallbackMonitor(fn)],
+)
+```
+
+- **`storage=`**: `DataTreeStorage(var_names=..., ...)`, the default, keeps the run in memory. `ZarrStorage(path, ...)` writes it to disk as it runs. Either way, `pymc.sample` returns the storage's `DataTree`.
+- **Every storage keeps each chain's latest checkpoint**, with the run's record, so a run whose sampler saves checkpoints, as PyMC's do, can be resumed: from the zarr store after a crash, or from a returned `DataTree` after a stop (see [Blocking, non-blocking and resuming](#blocking-non-blocking-and-resuming)). Passing a storage that holds an unfinished run resumes it.
+- **`monitor=`** takes one monitor or several: a progress bar, log lines, a progress file, or `CallbackMonitor(fn)` in place of `callback=`. Without it, `progressbar` chooses the defaults: a progress bar in a terminal or a notebook, and a progress file in a non-interactive session, such as a batch job, where nobody sees a bar.
+- **Stopping early is a stop condition of the schedule**, such as `Iterations(5000) | EssAtLeast(400)`, not a monitor's job (see [Stop conditions](#stop-conditions)).
+
+The contracts are in [Storage](#storage) and [Monitors](#monitors).
+
+# Part II: Writing a step or a sampler
+
+This part is for authors of sampling libraries who want PyMC to run their algorithms, such as nutpie, numpyro, blackjax and pymc-bart. It describes the contracts they implement, how PyMC finds their code, and how they test it. M0 defines the contracts, M5 adds the plugin registry and the first adapters, and M8 writes the guide and ports pymc-bart.
+
+The components that PyMC's own steps and samplers are built from are in [Part III](#part-iii-inside-pymc). A step's author reads [Steps](#steps), [Step state](#step-state) and [Compiled bundles](#compiled-bundles) there too.
+
+## A step or a sampler
+
+| A library provides | When | PyMC provides the rest | Examples |
+|---|---|---|---|
+| a `Step` | its algorithm is one transition, which can run in PyMC's loop | the loop, initialization, adaptation, checkpoints, runners, storage and monitors | pymc-bart's tree sampler; later, blackjax's kernels |
+| a `Sampler` | it runs its own loop, warmup included | what it doesn't bring itself: compilation and initialization (`prepare`), storage and monitors (`ChainRecorder`), and a helper for its `RunHandle` | nutpie, numpyro, blackjax |
+
+**A `Step`**, in short. The whole contract is in [The contract](#the-contract).
+
+```python
+class Step(ABC, Generic[StateT, BundleT, ParamsT, SignalsT]):
+    State: type[StateT]          # everything that changes between transitions, RNG included
+    Bundle: type[BundleT]        # the compiled functions it needs, usually one of PyMC's bundles
+    Params: type[ParamsT]        # what adapters may tune
+    Signals: type[SignalsT]      # what each transition reports to adapters
+
+    def init(self, state: StateT, bundle: BundleT) -> StateT: ...
+    def transition(self, state: StateT, bundle: BundleT) -> tuple[StateT, Stats, SignalsT]: ...
+```
+
+- **A step is configuration plus a pure transition.** Users pass it to PyMC's sampler: `StepSampler(step=MyStep(...))`.
+- **Its state is explicit, and recorded field by field**, so PyMC checkpoints and resumes it without knowing what it holds.
+- **It declares the space it works in and the stats it returns**, so PyMC rejects a model or a schedule it can't serve before sampling starts.
+
+**A `Sampler`** implements `setup`, which prepares a run and returns a `RunSpec`, and `start`, which runs it and returns a `RunHandle`. Its constructor takes every setting of its algorithm, named as its library names them, because users pass it, configured, as `sampler=`. Checkpoints are encouraged, not required: a sampler that saves none still runs, but its runs can't be resumed or extended. The contract follows.
+
+## Samplers
+
+This is by far the most important design piece of the document. Every component in [Part III](#part-iii-inside-pymc) was designed with the `Sampler` in mind. They split parts of the MCMC algorithm away from the sampling loop itself: `Step`s handle Markov transitions, `Schedule`s handle tuning, `Storage` and `Monitor`s handle the output. What remains, and is the `Sampler`'s responsibility, is the loop that builds the chain of draws, and the setup that prepares it.
+
+### What a sampler does
+
+A sampler handles a run in two steps:
+
+- **`setup(model, request)` prepares the run in the calling process**, and returns a `RunSpec`. It validates the arguments, compiles what the run needs and initializes the chains, all before any chain starts.
+- **`start(spec, storage, monitor)` runs it**, and returns a `RunHandle` at once.
+
+`Sampler` is one contract for every sampler, PyMC's and external libraries'. There are two kinds:
+
+- **PyMC's `StepSampler` runs PyMC `Step`s in the canonical loop**, `run_chain`. Its settings are the algorithm's: the step, the initialization and the schedule. Where and when its chains run is its runner's business: `InlineRunner` in the calling thread, `ProcessRunner` in worker processes, and possibly future runners on a Dask cluster. A step sampler that compiles its loop, for example in JAX, would subclass `StepSampler` and reuse its `setup`.
+- **Other samplers run a whole loop of their own**: PyMC's `SMCSampler`, or a library's, such as nutpie's in Rust. They need no `Step`: the algorithm's settings are the sampler's own, and so is any warmup. Each defines its own `RunSpec` subclass, holding whatever its loop needs, such as nutpie's compiled model.
+
+Both kinds build on the same parts, so their output looks the same, and the settings they share mean the same thing with each:
+
+- `prepare` compiles the bundle and initializes the chains (see [Body](#body)).
+- Each chain's `ChainRecorder` carries its draws to storage and its events to the monitor (see [The canonical loop](#the-canonical-loop)).
+
+Every spec extends one base class, and storage, monitors and the run handle read only its fields:
+
+```python
+@dataclass(frozen=True, kw_only=True)
+class RunSpec:                                   # what every sampler's setup returns
+    description: str                             # for log lines and the output's attributes, e.g. "NUTS: [mu, sigma]"
+    bundle: CompiledBundle                       # postprocesses every chain's draws
+    init_result: InitResult                      # positions and approximation from initialization
+    schedule: ResolvedSchedule                   # the phases (see "The canonical loop"); adapters only for step samplers
+    stats: Mapping[str, Stat]                    # every stat the draws carry
+    seeds: tuple[int, ...]                       # one per chain, from prepare
+    checkpoint: Checkpoint[Any] | None = None    # set when resuming
+
+    @property
+    def chains(self) -> int:
+        return len(self.seeds)
+
+
+@dataclass(frozen=True, kw_only=True)
+class StepRunSpec(RunSpec):                      # what StepSampler.setup returns
+    step: Step
+    states: Mapping[tuple[int, ...], StepState]  # the chains a state holds → its starting state:
+                                                 # (ch,) for a chain step, a group's chains for a population step
+    checkpoint: Checkpoint[ControlPoint] | None = None   # narrowed: StepCheckpointCodec decodes it
+```
+
+- **A step sampler sends its spec to its workers, so a `StepRunSpec` must pickle whole.** Pickle is only used between the calling process and its own workers, never in what storage keeps.
+- **Storage records the spec as the sampler encodes it** (`Sampler.record`; see [Serialization, checkpoints and resume](#serialization-checkpoints-and-resume)).
+  - By default, `record` encodes the base fields, with the bundle's fingerprint in place of the bundle. A sampler that resumes adds its own fields: `StepSampler` adds the step and the starting states.
+  - The sampler's `resume` rebuilds the spec from that record, with a fresh bundle whose fingerprint must match.
+  - A field that isn't recorded, such as nutpie's compiled model, is rebuilt by `resume`, or its sampler doesn't resume.
+
+For a step sampler, running the chains is split into two areas of influence:
+
+- **How a chain is supposed to run:** PyMC prescribes what we call the canonical loop, `run_chain`: complete the step's state, run adapters, detect some phase stop conditions, fix the tuned values, and save a checkpoint at every phase end and at the chain's end.
+- **Where and when chains run:** the sampler's runner is responsible for this. It runs the chains in the calling thread or in worker processes, drives each chain's generator, and implements the controls: pause, stop, cancel and checkpoint. The sampler gives each chain its recorder. A step sampler that compiles its loop is its own runner.
+
+So the step decides how a chain moves, the schedule how it is tuned, and the runner where and when it runs.
+
+`run_chain` has two roles:
+
+- **It is the code that `StepSampler` runs on every runner:** `InlineRunner` and `ProcessRunner`, and potentially future runners that change where the chains run, for example using Dask for distributed computation. A future step sampler that compiles the loop, for example in JAX, follows the same rules, with chunk boundaries as its control points (see [Lowering the loop](#lowering-the-loop-to-an-accelerated-language-future)).
+- **It is the reference for a sampler that runs its own loop**, such as nutpie's. That sampler never calls `run_chain`, but it produces the same events in the same order (see [What every run produces](#what-every-run-produces)), through the same `ChainRecorder`s.
+
+### The sampler contract
+
+```python
+SpecT = TypeVar("SpecT", bound=RunSpec)
+CkptT = TypeVar("CkptT", bound=ChainCheckpoint)  # what one chain's checkpoint holds
+
+
+class Sampler(ABC, Generic[SpecT, CkptT]):
+    name: ClassVar[str]                          # its name in the plugin registry and in checkpoints
+    accepts: ClassVar[frozenset[str]]            # the arguments of pymc.sample it uses; the others raise
+    checkpoint_codec: CheckpointCodec[CkptT] | None = None   # how its checkpoints are stored; None: it saves
+                                                 # none. Not a ClassVar, which can't hold a type variable
+
+    def __init__(self, **config): ...            # typed, immutable settings: all of the algorithm's
+
+    @property
+    def capabilities(self) -> SamplerCapabilities: ...   # a class attribute is enough for most samplers;
+                                                         # PyMC's take their runner's
+
+    # In the calling process, before any chain starts
+    def for_run(self, cores: int | None, chains: int) -> Self:   # before setup or resume
+        return self                              # PyMC's samplers choose their runner here, if none was given
+
+    @abstractmethod
+    def setup(self, model: Model, request: SampleRequest) -> SpecT: ...
+
+    def record(self, spec: SpecT) -> Encoded:    # what storage.begin stores for a resume
+        return encode_run_spec(spec)             # the base fields; a sampler that resumes adds its own
+
+    def resume(self, model: Model, checkpoint: Checkpoint[CkptT]) -> SpecT:   # from what storage holds
+        raise UnsupportedControl("resume", sampler=self.name)
+
+    def extend(self, spec: SpecT, phases: Schedule) -> SpecT:   # a resumed, finished run, with phases appended
+        raise UnsupportedControl("extend", sampler=self.name)
+
+    @abstractmethod
+    def start(self, spec: SpecT, storage: Storage, monitor: Monitor) -> RunHandle: ...
+
+    def default_chains(self, cores: int | None) -> int:          # cores=, if the user passed it
+        return max(2, cores or min(4, os.cpu_count() or 1))     # as today: max(2, cores), cores = min(4, CPUs)
+
+
+class StepSampler(Sampler[StepRunSpec, ControlPoint]):   # PyMC's MCMC: runs Steps in the canonical loop
+    name = "pymc"
+    checkpoint_codec = StepCheckpointCodec()     # "pymc/1": arrays and JSON, field by field; no pickle
+
+    def __init__(
+        self,
+        step: Step | BlockedStep | Sequence[Step | BlockedStep] | None = None,  # legacy steps run via LegacyStep
+        *,
+        init: InitStrategy | None = None,        # a stage or a pipeline, its root with the initial values;
+                                                 # None → step.default_init()
+        schedule: Schedule | None = None,        # None → default_schedule(step, tune, draws)
+        runner: Runner | None = None,            # None → for_run chooses one from cores and chains
+    ): ...
+
+    def for_run(self, cores, chains) -> "StepSampler": ...     # the runner, if None: default_runner(cores, chains)
+    def setup(self, model, request) -> StepRunSpec: ...        # see "Body"
+    def record(self, spec) -> Encoded: ...       # adds the step and the starting states
+    def resume(self, model, checkpoint) -> StepRunSpec: ...    # rebuilds the bundle; checks its fingerprint
+    def extend(self, spec, phases) -> StepRunSpec: ...         # checks, resolves and appends the phases
+
+    # Optional hooks
+    def default_step(self, model: Model) -> Step:              # when the user passes no step
+        return assign_steps(model)                             # competence, as today
+
+    def check_step(self, step: Step) -> None:                  # raises for a step it can't run
+        return None
+
+
+@dataclass(frozen=True, kw_only=True)
+class SampleRequest:                             # pymc.sample's arguments after translation; nothing resolved
+    draws: int
+    tune: int | None
+    chains: int | None                           # chains=, else sampler.default_chains(cores); set before setup
+    cores: int | None                            # chooses PyMC's runner, or goes to a library's sampler
+    random_seed: RandomState
+    model_transform: Callable[[Model], Model] | None
+    compile_kwargs: dict                         # backend= already folded in
+    sampler: Sampler | str | None                # the algorithm's settings are in here; never in the request
+    storage: Storage | None
+    monitor: Monitor | Sequence[Monitor] | None
+    progressbar: bool | ProgressBarOptions
+    given: frozenset[str]                        # the arguments the user passed
+
+
+@dataclass(frozen=True)
+class SamplerCapabilities:
+    controls: frozenset[Literal["pause", "resume", "stop", "cancel", "checkpoint"]]
+    progress: Literal["per_draw", "per_chunk", "end_only"]
+    streaming_output: bool        # draws arrive during the run, or only at the end
+    live_stats: bool              # the draws' stats reach the monitor during the run
+
+
+@dataclass(frozen=True, kw_only=True)
+class ChainCheckpoint:                           # every sampler's checkpoint extends it; PyMC reads only these
+    progress: PhaseProgress                      # where the chain is in the schedule
+    boundary: Literal["phase_end", "end"] | None = None   # set at a phase end and at the chain's end
+
+
+@dataclass(frozen=True, kw_only=True)
+class OpaqueCheckpoint(ChainCheckpoint):         # for a library with its own binary format
+    data: bytes                                  # PyMC stores it as one uint8 array and never reads it
+
+
+class CheckpointCodec(Protocol[CkptT]):
+    format: str                                  # family and version, e.g. "pymc/1", "nutpie/1"
+    def encode(self, payload: CkptT) -> Encoded: ...
+    def decode(self, encoded: Encoded, format: str) -> CkptT: ...   # raises for a version it can't read
+```
+
+- **Every checkpoint extends `ChainCheckpoint`.** So whatever else a sampler saves, PyMC knows where each chain was, for every sampler and without its codec:
+  - The recorder builds the stored header from these fields, and checks them against the draws it has received.
+  - `start_sampling` reads them on resume, for example to tell the monitor where each chain starts (`RunInfo.start`).
+- **A step sampler's checkpoint is its `ControlPoint`** (see [The canonical loop](#the-canonical-loop)), which adds the step state and the adapter states.
+- **PyMC ships three codecs:**
+  - `StepCheckpointCodec`, for its step samplers;
+  - `StructuredCodec(cls, format)`, for a library's own `ChainCheckpoint` subclass, recorded field by field like a step state;
+  - `OpaqueCodec(format)`, for an `OpaqueCheckpoint`. Its base fields go into JSON, and its bytes into one `uint8` array.
+
+  A library can also write its own codec. `Encoded`, arrays plus JSON, is what storage writes (see [Serialization, checkpoints and resume](#serialization-checkpoints-and-resume)).
+
+- **`setup` and `start` are required.** `checkpoint_codec`, `record`, `resume`, `extend`, `default_chains`, `for_run` and `StepSampler`'s hooks are optional. A sampler without `resume` produces runs that can be restarted but not resumed, and a sampler without `extend` produces runs that can't be extended (see [Extending a finished run](#extending-a-finished-run)).
+  - An optional operation that a sampler, a run handle or a storage doesn't support raises `UnsupportedControl`, from `pymc.exceptions`. It is a `NotImplementedError` that names the operation and who doesn't support it, such as `'resume' is not supported by 'nutpie'`.
+- **A sampler doesn't have to checkpoint.** PyMC supports this, though it doesn't encourage it, for example for a library that has no way to save its state yet. Such a sampler has no `checkpoint_codec`, and is declared as `Sampler[MyRunSpec, Never]`:
+  - Its capabilities can't list `"stop"` or `"checkpoint"`, which both save checkpoints. So a `with` block cancels its run instead of stopping it.
+  - At its phase ends and its end, its recorders only write the open batch.
+  - Its runs can't be resumed, after a stop, a crash or from a returned `DataTree`, and can't be extended. The run record says so, so a storage that holds such a run raises `UnsupportedControl` when asked to resume it, before it drops any draw.
+  - If its run fails or is cancelled, the draws already in storage can still be read, with `storage.result()`, but the rest of the run is lost. With `streaming_output=False`, that is all of it.
+  - The conformance kit skips the checkpoint checks for it, checks that resuming its run raises, and reports that its runs can't be resumed.
+- **There is no separate contract for samplers that run their own loop.** `Sampler` is that contract, and PyMC's MCMC is its first subclass, `StepSampler`. So `start_sampling` never needs to know what a step is: it calls `setup`, then `start` (see [Body](#body)).
+- **A sampler holds every setting of its algorithm.** The step, the initialization and the schedule are `StepSampler`'s constructor arguments, the kernel is `SMCSampler`'s, and nutpie's settings are `NutpieSampler`'s. So users configure each algorithm the same way, and a sampler never receives a setting it doesn't define. Only the settings that every algorithm shares come through the request.
+- **`setup` does everything slow, and validates first.** It compiles, initializes and builds the starting states, so `start` can return at once. Whatever can be checked without compiling is checked first: `StepSampler.setup` checks the schedule before it compiles anything, so a mistake raises in a second instead of after minutes of compilation or ADVI.
+- **Every `setup` should call `prepare`, as PyMC's do.** It is the shared middle: the bundle cache with `model_transform` and the backend, the space check, initialization and the seeds. So these settings mean the same thing with every sampler. The conformance kit checks that a sampler honours the ones it accepts (see [Conformance kit](#conformance-kit)).
+- **`accepts` lists the arguments of `pymc.sample` that the sampler uses**, out of those every algorithm may share: `draws`, `tune`, `chains`, `cores`, `random_seed`, `model_transform`, `backend` and `compile_kwargs`. `start_sampling` raises for any other argument the user passed, before `setup`, so nothing is silently ignored. `model`, `sampler`, `storage`, `monitor` and `progressbar` are `start_sampling`'s own, so every sampler accepts them.
+  - `StepSampler` accepts every argument. With `InlineRunner`, which runs one chain at a time, it raises for `cores > 1` when more than one chain runs. `pm.sample(chains=1, cores=4)` still works, as it does today.
+  - nutpie's and blackjax's samplers accept them all too. They run their own warmup, so they have no `step` or `schedule` setting.
+  - `SMCSampler` leaves out `tune`, because SMC doesn't tune (see [SMC](#smc)).
+- **`StepSampler`'s hooks.**
+  - `default_step` is the step used when the user passes none: `assign_steps` for PyMC's samplers. A future step sampler that loops in JAX could return its own NUTS.
+  - `check_step` rejects a step the sampler can't run, such as a step that such a JAX sampler can't compile.
+- **The type parameters tie a sampler's methods together.**
+  - A type checker sees that `NutpieSampler.start` receives the `NutpieRunSpec` that its `setup` returned.
+  - It also sees that a sampler's `resume` reads the same checkpoint type its loop saves. That matters most here, because a checkpoint goes into storage and comes back on resume, possibly in another process days later. Without the check, a mismatch would only show up then.
+  - Both are invariant, because each is both returned and taken, so `start_sampling` holds a `Sampler[Any, Any]`. The generics help sampler authors, not callers.
+- **The checkpoint's type is the sampler's choice, and its codec is how it crosses into storage.**
+  - A step sampler's checkpoint is the chain's `ControlPoint`, recorded field by field, so PyMC can read and check its own checkpoints, and nothing is pickled.
+  - A library can keep its state as opaque bytes in its own format, for example produced by nutpie's Rust code, in an `OpaqueCheckpoint`. PyMC never reads the bytes, and users who choose that library trust its authors with them.
+  - Storage isn't generic. It only ever sees a header (chain, draw, boundary, format) and the `Encoded` payload (see [Storage](#storage)).
+  - On resume, `start_sampling` compares the recorded format with the sampler's codec before decoding. So another sampler's checkpoint fails with a clear error, not a decoding crash.
+  - PyMC still checks every checkpoint's base fields, because storage depends on them: the position must be that of the last iteration the chain's recorder received. A bad payload can only break its own sampler's resume, never the stored draws.
+- **`start` returns at once**, with a `RunHandle` (see [The run handle](#the-run-handle)). A blocking `pymc.sample` waits on it.
+- **The capabilities tell the monitor, the storage and the user what the sampler allows.** For example, a progress bar learns whether progress comes per draw or per chunk, and the run handle raises for a control the sampler doesn't have.
+  - Most samplers set them as a class attribute. PyMC's samplers take their runner's, because the controls depend on where the chains run. So `capabilities` is a property, read after `for_run`.
+- **`setup` isn't a template method.** It could be a fixed sequence of hooks, first choosing, then `prepare`, then building the spec, which would guarantee that `prepare` runs. But that would need a third type parameter, for what a sampler chooses before compiling, such as a step sampler's step and schedule. Checking the result in the conformance kit is simpler.
+
+### What every run produces
+
+Every sampler, internal or external, produces the same events. The conformance kit's `check_sampler` checks a sampler against this list (see [Conformance kit](#conformance-kit)).
+
+For the run:
+
+1. **Start.** `start_sampling` calls `storage.begin(spec, run)` after `setup` and before `start`, or `storage.resume()` before `Sampler.resume`. The sampler calls `monitor.on_start(info)` before any draw.
+2. **Each chain's events**, listed below.
+3. **Finish**, once every chain has finished or stopped: `storage.finalize(report)`, then `monitor.on_finish(report)`. Nothing reaches storage or the monitor after it.
+
+For each chain, in this order:
+
+1. **One draw per iteration**, labeled with its phase and whether it is warmup. Draws reach storage in iteration order, in batches (`ChainWriter.write`; see [The common output format](#the-common-output-format)). A phase with `record=False` stores none.
+2. **Progress and warnings:** progress events at most every `monitor.progress_interval` seconds (`monitor.on_progress`), and a warning for each stat declared with `warning=True` that fires (`monitor.on_warning`). See [Monitors](#monitors).
+3. **A phase end**, after the phase's last draw and before the next phase's first. The open batch is written, and a checkpoint saves the values the phase's adapters ended with, the position in the schedule and the state (`monitor.on_phase_end`).
+4. **The chain's end**, after its last phase end: a last checkpoint saves the chain's final state, which for a step sampler is the one `step.finalize` gives.
+
+- **Each chain's events come from its `ChainRecorder`**, whichever sampler feeds it (see [The canonical loop](#the-canonical-loop)). So a sampler only produces the run's events itself.
+- **Order.** Each chain's events come in the order above. Chains have no order relative to one another.
+- **Checkpoints** are saved per chain, only at control points (`ChainWriter.save_checkpoint`): at every phase end and at the chain's end, and whenever the sampler takes one. When one is saved, storage already holds every draw of the chain up to it. Resuming first drops the draws stored after it (`storage.resume`).
+- **What depends on the capabilities:**
+  - `progress`: progress events come per draw, per chunk, or only at the end.
+  - `live_stats=False`: progress events carry no step stats.
+  - `streaming_output=False`: each chain's draws arrive only when the sampler finishes, still in order. A crash during the run loses them.
+  - `controls`: without `"checkpoint"`, the user can't ask for a checkpoint, and each chain is checkpointed only at its phase ends and its end.
+  - A sampler without a `checkpoint_codec` saves no checkpoint at all. At its phase ends and its end it only writes the open batch, so storage doesn't get the tuned values, and its runs can be restarted but not resumed (see [The sampler contract](#the-sampler-contract)).
+
+## Plugins: external steps and samplers
+
+### What an external library provides
+
+An external library implements the same contracts as PyMC does: `Step` for one transition, and `Sampler` for a whole run.
+
+| | Implements | Holds | Runs in | Examples |
+|---|---|---|---|---|
+| **Step** | `Step`, plus its `State` and `Bundle` | the algorithm's settings | any step sampler: PyMC's, or the library's own | pymc-bart's tree sampler (M8); later, blackjax's kernels |
+| **Sampler** | `Sampler`, with its own `RunSpec`, and its own checkpoint format if it saves checkpoints | all of the algorithm's settings, and those of where its loop runs: workers, threads, devices | the library's own runtime | `NutpieSampler`, `BlackjaxSampler`, numpyro's `MCMC` |
+
+- **nutpie runs its whole loop in Rust, so it provides only a `Sampler`.**
+  - There is no transition to wrap, so a `Step` would only carry settings. `NutpieSampler` takes nutpie's settings itself and runs its own warmup. Its `NutpieRunSpec` holds nutpie's compiled model.
+  - In this sketch, it compiles and initializes through `prepare`, and writes through `ChainRecorder`s. So its own `init` setting, and `model_transform`, `random_seed`, storage and monitors, work as they do with PyMC's samplers. nutpie can also write to its own storage instead (see below).
+  - If nutpie later exposes a single transition to Python, it can add a `Step` that PyMC's samplers run, next to its sampler.
+- **numpyro's and blackjax's samplers already work this way today.** PyMC compiles the JAX log density for them, computes the starting points and postprocesses the draws (`_sample_numpyro_nuts` and `_sample_blackjax_nuts` in `pymc/sampling/jax.py`). Their adapters move that code out of PyMC, with `prepare` and `ChainRecorder` in place of `_get_batched_jittered_initial_points` and `_postprocess_samples`.
+  - `BlackjaxSampler` runs blackjax's window adaptation and then a scan of NUTS draws, both in JAX, as `nuts_sampler="blackjax"` does today (`_blackjax_inference_loop`). So, like nutpie's, it has no `step` or `schedule` setting.
+- **blackjax's kernels could later run as `Step`s.** They are already pure `(state, key) -> state` functions, so each could wrap as a `Step` that composes with PyMC's steps in a compound. A step sampler that runs steps in a compiled JAX loop (`lax.scan` over draws, `vmap` over chains) would reuse `StepSampler.setup`. Both are left for the future, with [Lowering the loop](#lowering-the-loop-to-an-accelerated-language-future).
+- **Settings follow the library.** Each step and sampler takes typed constructor arguments, named as its library names them. Only the settings that every algorithm shares (`draws`, `chains`, `random_seed`, …) have one PyMC name, and they are `pymc.sample`'s. This is the pattern of the inference-configuration sketch credited under [Initialization](#initialization). A setting the configuration can't use raises.
+- **Using PyMC's parts is a choice.** A library's sampler can use PyMC's compilation, initialization, storage and monitors, so that they work as with PyMC's samplers, or bring its own. nutpie can write its draws to its own storage, and blackjax shows its own progress bar. What `storage=` and `monitor=` then mean for it, and how its result still becomes the `DataTree` that `pymc.sample` returns, are open (see [Open questions](#open-questions)).
+- **There is one entry point, `pymc.sample`.** A library provides steps and samplers, not a configured object with its own `sample` method, so the same user code works with every library.
+
+Here is an illustrative sketch. The library calls, settings, stats and capability values are placeholders, not nutpie's actual API.
+
+```python
+@dataclass(frozen=True, kw_only=True)
+class NutpieRunSpec(RunSpec):
+    compiled: nutpie.CompiledModel           # used in the calling process only; not recorded
+    settings: NutpieSettings
+
+
+class NutpieSampler(Sampler[NutpieRunSpec, Never]):        # it saves no checkpoints
+    name = "nutpie"
+    capabilities = SamplerCapabilities(
+        controls=frozenset({"pause", "resume", "cancel"}), progress="per_chunk",
+        streaming_output=True, live_stats=True)
+    accepts = frozenset(
+        {
+            "draws",
+            "tune",
+            "chains",
+            "cores",
+            "random_seed",
+            "model_transform",
+            "backend",
+            "compile_kwargs",
+        }
+    )    # every shared argument; nutpie's settings, init included, are its constructor's
+    # No checkpoint_codec: nutpie keeps no checkpoints in this sketch, so its runs can't be resumed
+    stats = {
+        "diverging": Stat(np.bool_, arviz_name="diverging", monitor="sum", warning=True),
+        "step_size": Stat(np.float64, arviz_name="step_size", monitor="last"),
+        ...
+    }
+
+    # nutpie's settings, named as nutpie names them: the algorithm's and the loop's,
+    # plus PyMC's initialization, which prepare runs; its root holds the initial values
+    def __init__(self, *, init: InitStrategy | None = None,
+                 target_accept=0.8, low_rank_mass_matrix=False, ...): ...
+
+    def setup(self, model, request):
+        reject_backend(request, allowed=("numba", "jax"))
+        init = with_root(self.init or SupportPoint())   # one start, which nutpie jitters
+        p = prepare(
+            model,
+            request,
+            Bundle=ModelBundle,
+            init=init,
+            requirements=Requirements(space="unconstrained", gradient=True, values="continuous"),
+        )
+        positions = p.init_result.positions
+        if (positions == positions[0]).all():                 # every chain starts from the same point
+            start = dict(initial_point=positions[0])          # nutpie jitters it for each chain, as today
+        else:                                                 # e.g. per-chain initvals, a jittered root, Pathfinder
+            start = dict(init_point_fn=lambda model, rng, chain_id: positions[chain_id])   # no jitter on top
+        compiled = nutpie.compile_pymc_model(p.bundle.model, **start, ...)
+        return NutpieRunSpec(
+            description="nutpie NUTS",
+            bundle=p.bundle,
+            init_result=p.init_result,
+            schedule=warmup_then_sample(tune=request.tune, draws=request.draws),   # two phases, no adapters
+            stats=self.stats,
+            seeds=p.seeds,
+            compiled=compiled,
+            settings=self.settings_for(request),
+        )
+
+    def start(self, spec, storage, monitor):
+        tune, draws = phase_lengths(spec.schedule)
+        run = nutpie.sample(
+            spec.compiled,
+            tune=tune,
+            draws=draws,
+            chains=spec.chains,
+            seed=spec.seeds[0],
+            blocking=False,
+            **spec.settings
+        )
+        recorders = {
+            ch: ChainRecorder(
+                ch,
+                spec,
+                self.checkpoint_codec,
+                storage.chain_writer(ch),
+                monitor,
+                storage.draws_per_batch
+            ) for ch in range(spec.chains)
+        }
+        return ExternalRunHandle(
+            run, spec, recorders, translate=to_raw_draws, storage=storage, monitor=monitor
+        )
+```
+
+- **Each chain starts where initialization put it.** nutpie takes either one starting point, which it jitters for each chain with its own seeds, as with today's `initial_points` (`pymc/sampling/mcmc.py:443`), or an `init_point_fn(model, rng, chain_id)` callable that gives each chain its start.
+  - When every chain starts from the same point, as with the default `SupportPoint()`, with or without one dict of initial values, `NutpieSampler` passes that point, and nutpie jitters it as today.
+  - Otherwise, it wraps the chains' positions in an `init_point_fn` that returns chain `chain_id`'s position. nutpie adds no jitter on top, so each chain starts exactly where initialization put it.
+  - So a root with initial values per chain, a jittered root and stages such as Pathfinder work with nutpie. Today, per-chain `initvals` raise with nutpie.
+- **`ExternalRunHandle` is a helper, not a contract.**
+  - PyMC provides it for a library run that can be polled. It sends `on_start`, feeds each chain's recorder with the run's new draws, and maps the handle's controls to the library's.
+  - At the end, it builds the report, and calls `storage.finalize` and `on_finish`.
+  - A library whose runtime works differently writes its own `RunHandle`.
+- **nutpie doesn't checkpoint in this sketch, so it has no codec**, and its runs can't be resumed (see [The sampler contract](#the-sampler-contract)). If nutpie adds checkpoints, the adapter becomes a `Sampler[NutpieRunSpec, OpaqueCheckpoint]` with `checkpoint_codec = OpaqueCodec(format="nutpie/1")`, for nutpie's own bytes, lists `"stop"` and `"checkpoint"` in its controls, and passes the bytes nutpie's Rust code produces to `recorder.checkpoint(OpaqueCheckpoint(progress=..., data=blob))`, with the chain's position when nutpie took them. It then implements `resume`, which hands each chain's bytes back to nutpie together with the recompiled model. PyMC stores the bytes as one array, and never reads them, but it still knows where each chain was.
+- **It records only the base fields**, with the default `record`. A nutpie sampler that resumes would add its settings to the record, as JSON, and rebuild its compiled model from the model, as `setup` does.
+
+### Entry points: plugging in without changing PyMC
+
+An entry point is standard Python packaging metadata. A plugin package declares, in its own `pyproject.toml`:
+
+```toml
+[project.entry-points."pymc.samplers"]
+nutpie = "nutpie.pymc_adapter:NutpieSampler"
+```
+
+A library that provides steps declares them the same way, in the `pymc.steps` group, and one that provides adapters, in the `pymc.adapters` group. If blackjax later provides its kernels as steps, that would be, for example, `blackjax-nuts = "blackjax.pymc_adapter:BlackjaxNUTS"`.
+
+PyMC finds installed plugins with `importlib.metadata.entry_points(group="pymc.samplers")`, by name:
+
+- **Nothing is imported until someone asks for that name.** Discovery reads metadata only.
+- **Passing an instance always works too.** `sampler=NutpieSampler(...)` needs no registration.
+- **`pm.get_sampler(name)` returns the class a name resolves to**, without building it, so users can configure it: `pm.get_sampler("nutpie")(target_accept=0.9)`. `sampler="nutpie"` is `pm.get_sampler("nutpie")()`.
+- **What this buys:**
+  - PyMC stops hard-coding the list of external samplers.
+  - Version checks and output patching (`_nutpie_meets_min_version`, `patch_nutpie_idata`) move out of `pymc/sampling/mcmc.py` and into the adapters.
+  - Anyone can publish a step or a sampler that `pymc.sample` runs, without a PR to PyMC.
+
+### Versioning the extension API
+
+The dependency is on **the contract**, not on PyMC releases.
+
+- PyMC exposes a separate integer, `pymc.api.API_VERSION`. It is bumped only when the extension contracts change, with a deprecation window. The same idea is used by `__array_api_version__` and DLPack versions.
+- **`pymc.api` is the one place to import the contracts from.** Each contract is defined in the module it belongs to, such as `pymc.step_methods.base`, `pymc.storage.base` or `pymc.tuning.schedule`, and `pymc.api` re-exports every one of them. A test checks that nothing is missing.
+- **The version can be read without importing PyMC.** The build copies `API_VERSION` into PyMC's package metadata, as the name of an entry point in the `pymc.api` group. `pymc/api.py` is the only place the number is written, and `setup.py` parses it without importing PyMC.
+- The adapter module imports PyMC lazily, so the plugin library still works without PyMC installed. It reads the version and picks the matching adapter, so introspect-and-dispatch works and there is no permanent dependency:
+
+  ```python
+  from importlib.metadata import entry_points
+
+  api = max(int(ep.name) for ep in entry_points(group="pymc.api"))   # or pymc.api.API_VERSION
+  NutpieSampler = _SamplerV2 if api >= 2 else _SamplerV1
+  ```
+- The library's CI runs PyMC's conformance kit against each PyMC version it supports.
+- **Where adapters live:**
+  - In the library: recommended, because whoever knows the library maintains its adapter.
+  - In PyMC: as today.
+  - In a third package: also possible.
+
+### Security: protecting entry points from hijacking
+
+**Threat model.**
+
+- Any installed distribution can declare any entry-point name, including `nutpie`. A typosquatted package, or a compromised transitive dependency, could therefore register `nutpie` and take over `pymc.sample(sampler="nutpie")`.
+- That is the risk worth defending against.
+- An unfamiliar name such as `"jibberish"` is a different case. The user typed it, so asking for it is the user's trust decision.
+
+**What PyMC can't prevent, and why.** A malicious package that is already installed can run code without going through entry points at all:
+
+- at build time, for sdists;
+- at every interpreter start, through a `.pth` file;
+- whenever it is imported.
+
+From there it could monkeypatch `pymc` directly.
+
+So entry-point checks can't make a compromised environment safe. What they can do:
+
+- make sure a name means what the user thinks it means;
+- make collisions loud;
+- make provenance visible.
+
+The integrity of the environment as a whole depends on other tools: lockfiles with hashes, trusted publishing and attestations on the package index, and dependency review.
+
+**Failing at install time isn't possible.** Installing a wheel runs no code, and PyMC can't hook into the installation of another package. The earliest point at which PyMC sees a plugin is when it reads installed metadata.
+
+**The resolver.** It applies these rules:
+
+```python
+BUILTIN = {"pymc": StepSampler, "smc": SMCSampler}   # a name builds one with its defaults; for_run chooses its runner
+RESERVED = {                         # well-known names → the distributions allowed to provide them
+    "nutpie": {"nutpie"},
+    "numpyro": {"numpyro"},
+    "blackjax": {"blackjax"},
+}
+
+def resolve_sampler(name: Sampler | str) -> Sampler:
+    if isinstance(name, Sampler):                                  # 0. an instance needs no registry
+        return name
+    return get_sampler(name)()                                     # a name: its default settings
+
+
+def get_sampler(name: str) -> type[Sampler]:                       # public, as pm.get_sampler
+    if name in BUILTIN:                                            # 1. built-ins can't be shadowed
+        return BUILTIN[name]
+    eps = entry_points(group="pymc.samplers").select(name=name)
+    if not eps:
+        raise UnknownSampler(name, available=list_samplers())
+    providers = {normalize(ep.dist.name) for ep in eps}
+    if len(eps) > 1:                                               # 2. duplicate names are an error
+        raise AmbiguousSampler(name, providers)                    #    the user passes an instance instead
+    (ep,) = eps
+    expected = RESERVED.get(name)
+    if expected is not None and normalize(ep.dist.name) not in expected:
+        raise UntrustedProvider(name, provider=ep.dist.name, expected=expected)   # 3. reserved names are pinned
+    if not plugin_policy().allows(name, ep.dist.name):             # 4. optional allowlist
+        raise PluginNotAllowed(name, ep.dist.name)
+    cls = ep.load()                                                # 5. plugin code is imported only now
+    log.info("Sampler %r from %s %s (%s)", name, ep.dist.name, ep.dist.version, ep.value)
+    return cls
+```
+
+The resolver is backed by three more measures:
+
+- **Nothing loads automatically.**
+  - `import pymc` never scans or loads plugins.
+  - A default `pymc.sample()` never consults entry points.
+  - PyMC never chooses a plugin by itself (no "use nutpie if it's installed").
+
+  This is the difference from systems that auto-load plugins, such as pytest's `pytest11`.
+- **Provenance is recorded.** The output's attributes record the distribution name, its version and the object path. This also helps reproducibility.
+- **A check command for CI:** `python -m pymc.plugins check` lists every plugin with its provider and fails on collisions or reserved-name violations. The first registry access in a session also warns about reserved-name violations, even for names nobody requested.
+
+**Trusted providers.**
+- **Reserved names**, enforced: PyMC pins the rightful owner of the names it knows about, and a mismatch is a hard error.
+- **An opt-in allowlist** for locked-down environments, set through configuration or an environment variable such as `PYMC_PLUGINS_ALLOW=nutpie,numpyro`, plus `PYMC_DISABLE_PLUGINS=1`. We can decide on this later on.
+
+We don't warn by default on every plugin that isn't on a PyMC-maintained list because:
+
+- it's annoying
+- it implies PyMC vouches for code it might not own or review
+- it makes PyMC a gatekeeper for the ecosystem, which works against the first goal of this refactor.
+
+## Conformance kit
+
+### How it is generic
+
+Every `Step` has the same signature. `init` is a pure function of `(state, bundle)`, and so is a chain step's `transition`. A population step's `transition` and every adapter's `update` also take `comm`, which is their only way to reach other chains or members. So the kit can drive any step directly, with no sampler and no processes, by supplying the `comm` itself:
+
+- **One shard: the identity**, as for a population step that runs unsharded.
+- **Several shards: a `comm` of the kit's own**, which runs each shard in a thread of one process with its own `clone()` of the bundle, and meets them at a `threading.Barrier` (see [How `comm` works](#how-comm-works)). Cloning is what makes threads safe here (see [Threads: not supported in v1](#threads-not-supported-in-v1)).
+
+The precedent is scikit-learn's `check_estimator` and `parametrize_with_checks`.
+
+```python
+from pymc.testing.conformance import parametrize_with_checks, check_sampler
+
+@parametrize_with_checks([RandomWalk(), GHMC(damping=0.9)])
+def test_conformance(step, check):
+    check(step)
+
+def test_nutpie_sampler():
+    check_sampler(NutpieSampler())
+```
+
+- Each check is a function `check_x(obj, ctx)`. The kit selects the checks that apply from what the object under test declares: its type (`Step`, `PopulationStep` or `Sampler`), its `requirements`, its `stats` and its `Params`.
+- Reference models live in `pymc.testing.reference_models`. Each pairs a model with a way to draw *exact* samples from its posterior:
+  - iid normal;
+  - a correlated normal with condition number 10³;
+  - a bounded variable with a transform;
+  - a discrete variable;
+  - a mixed model;
+  - a target for population steps.
+
+  The kit picks models according to `competence` and `requirements`.
+- With fixed seeds the statistical checks aren't flaky: a given seed either always passes or always fails. Tolerances are calibrated to Monte Carlo standard error so that false failures are very rare.
+
+### The checks
+
+| Check | How |
+|---|---|
+| Contract and types | `init` and `transition` return the declared `State`; the returned stats match the declared names, dtypes and shapes; the step, state and bundle pickle, for workers; the step records as its registry name and arguments, and the state field by field, and both come back equal; an `extendable` step's `finalize` returns its state unchanged. |
+| Purity | Snapshot the state, then `transition` the original and the snapshot: the outputs are identical, and an unrelated snapshot is unchanged. |
+| Resumability | Record the state mid-run, rebuild it from the record and continue: the result is bitwise identical to an uninterrupted run. This follows from purity. |
+| **Invariance** (the important one) | With params frozen, start M chains (e.g. 2,000) from **exact** draws of the reference posterior, plus exact auxiliary state such as GHMC's momentum. Run k steps. The M end points must still follow the posterior: per-coordinate KS tests and tests of mean and covariance, Bonferroni-corrected. It needs no convergence, so it is cheap and catches most bugs. |
+| Joint distribution test | Geweke's "getting it right" test: on a model whose data can be simulated, alternate between drawing data given θ and applying the step to θ given the data. θ's marginal must match the prior. |
+| Adapters | Pure; frozen in non-adaptive phases; a covariance adapter recovers a known covariance on a Gaussian. For `validity="diminishing"`, the parameter changes shrink as declared. |
+| Population (SPMD) | Runs with 1, 2 and 3 shards agree; the group's hyperparameters and RNG are identical on every shard; a group checkpointed on 2 shards resumes on 3 with the same draws. |
+| Composition | Invariance still holds inside a compound step alongside a reference step. |
+| Storage | Draws and checkpoints round-trip; after a simulated crash, `resume` reproduces an uninterrupted run, also from a checkpoint taken at a phase end; a `ChainWriter` pickles when `worker_writes` is set; a second run on a locked storage raises; `to_datatree()` includes the run record and each chain's latest checkpoint, and survives `to_netcdf` and `to_zarr`; nothing it stores is pickled, except under `allow_pickle`; what `capabilities` excludes, such as varying shapes, raises. |
+| Samplers | Setup honours the shared settings the sampler accepts, and its own: the initialization root's initial values reach the starting points, `model_transform` reaches the bundle, and the same `random_seed` gives the same draws. An argument outside `accepts` raises before setup. A bad schedule raises before anything is compiled. The controls listed in `capabilities` work (pause stops progress; cancel leaves valid partial output). The run's events arrive in order. Translated batches validate against `RawDraws`. Draw counts match. For a sampler with a codec: checkpoints decode with it, into the sampler's `ChainCheckpoint` subclass, with the position stored in their header; a checkpoint of another format raises before decoding. For one without: resuming its run raises `UnsupportedControl` before storage drops any draw, and the kit reports that its runs can't be resumed. For a sampler with `extend`: a run extended by k draws gives the same draws as one whose schedule had the extra phase from the start, also after a crash during the extension. |
+| Calibration (optional, heavy) | SBC. |
+
+The kit builds on `StepMethodTester` in `tests/helpers.py`, which already round-trips `sampling_state`.
+
+# Part III: Inside PyMC
+
+This part is for PyMC's maintainers. It starts with the plan, the milestones M0 to M8 and their rationale. It then describes every component in turn: how `start_sampling` runs a request, steps and their states, compiled bundles, initialization, adaptation and schedules, the output path to storage and monitors, how PyMC's samplers and runners run the chains, cross-chain communication, and SMC.
+
 ## Concrete plan and internal milestones
 
 The milestones are ordered by dependency, and each one leaves `main` releasable. **`pymc.sample` stays blocking and synchronous throughout, and keeps returning its results as it does today.** Most of its current arguments are absorbed by components. They keep working, with a deprecation warning, until they are removed; see [Backwards compatibility](#backwards-compatibility).
 
 | Milestone | Scope | Depends on | Exit criteria |
 |---|---|---|---|
-| **M0** Contracts | The extension contracts: the dataclasses and ABCs that steps, samplers, storages and monitors implement. Each is defined in the module it belongs to and re-exported from `pymc.api`, with `API_VERSION = 0`, which is also published as package metadata. PyMC's own implementations, such as `StepSampler`, `ControlPoint`, `ChainRecorder` and the concrete bundles, and the population tier come with the milestones that build them. So do the contract methods whose default needs those: `Step.default_sampler`, `Sampler.record`, `StoredRun.decode` and `OnBlock`'s binding check, and `CompiledBundle.clone` with the first code that calls a bundle from several threads. No behaviour change. | — | The types import, and this document matches them. |
-| **M1** Canonical loop | `InlineSampler`; the phase and schedule machinery; a `LegacyStep` adapter so every existing `BlockedStep` runs in the new loop; conformance kit v0 (contract, purity, resumability, invariance). | M0 | All existing step methods sample through `InlineSampler` via `LegacyStep`. A ported random-walk Metropolis passes the kit. |
+| **M0** Contracts | The extension contracts: the dataclasses and ABCs that steps, samplers, storages and monitors implement. Each is defined in the module it belongs to and re-exported from `pymc.api`, with `API_VERSION = 0`, which is also published as package metadata. PyMC's own implementations, such as `StepSampler`, `ControlPoint`, `ChainRecorder` and the concrete bundles, and the population tier come with the milestones that build them. So do the contract methods whose default needs those: `Sampler.record`, `StoredRun.decode` and `OnBlock`'s binding check, and `CompiledBundle.clone` with the first code that calls a bundle from several threads. Moving the algorithm's settings into the sampler changes three contracts already written: `SampleRequest` loses `step`, `initvals`, `init` and `schedule`, `Step.default_sampler` goes, and `Sampler.capabilities` becomes a property, next to the new `Sampler.for_run`. No behaviour change. | — | The types import, and this document matches them. |
+| **M1** Canonical loop | `StepSampler`, with the algorithm's settings, on `InlineRunner`; the phase and schedule machinery; a `LegacyStep` adapter so every existing `BlockedStep` runs in the new loop; conformance kit v0 (contract, purity, resumability, invariance). | M0 | All existing step methods sample through `StepSampler` and `InlineRunner` via `LegacyStep`. A ported random-walk Metropolis passes the kit. |
 | **M2** HMC split *(optional)* | NUTS and HMC ported as stateless steps. `DualAveraging`, `WindowedDiag`, `WindowedFull`, … extracted from `QuadPotential*`. `InitStrategy`, plus translation of the `init=` strings. | M1 | Posterior regression tests match legacy NUTS. Every legacy `init` string maps to an initialization plus NUTS's `mass_matrix_adapter`. |
 | **M3** Output and monitoring | `RawDraws`, `DrawBatch` and bundle `postprocess`. The `Storage` and `Monitor` base classes and their contracts, finalized here. Two storages: in-memory (`DataTreeStorage`, the default) and zarr (`ZarrStorage`); both persist the sampler state. Monitors: a progress bar and log lines matching today's, a `FileMonitor` that is the default in non-interactive sessions, and the adapter that keeps `callback=` working during its deprecation. | M1 | Steps run through `LegacyStep` produce the same `DataTree` on the old and new output paths. Both storages pass the kit's storage checks, including the checkpoint round trip. Without a terminal (a batch job), the default monitor writes progress to a file. |
-| **M4** Process sampler and non-blocking API | `ProcessSampler` with free-running workers; `RunHandle` with pause, resume, stop, cancel and checkpoint; resume from storage, including after a crash; extending a finished run; `start_sampling` and `sample_async`. `pymc.sample` is routed through the new stack: still blocking, still returning a `DataTree`, with the superseded arguments translated under a deprecation warning. | M3; M2 if included | The test suite passes on the new stack. With legacy steps and the same seed, the new stack reproduces today's draws. A run resumed after `stop()`, or after its process was killed, is bitwise identical to an uninterrupted one (same machine and backend). |
+| **M4** Process runner and non-blocking API | `ProcessRunner` with free-running workers; `RunHandle` with pause, resume, stop, cancel and checkpoint; resume from storage, including after a crash; extending a finished run; `setup_sampling`, `start_sampling` and `sample_async`. `pymc.sample` is routed through the new stack: still blocking, still returning a `DataTree`, with the superseded arguments translated under a deprecation warning, `step`, `init` and `initvals` into `sampler=StepSampler(...)` among them. | M3; M2 if included | The test suite passes on the new stack. With legacy steps and the same seed, the new stack reproduces today's draws. A run resumed after `stop()`, or after its process was killed, is bitwise identical to an uninterrupted one (same machine and backend). |
 | **M5** Plugins and external samplers | The entry-point registry with its security rules; adapters for nutpie, numpyro and blackjax, each providing its library's `Sampler`, which runs the whole loop, warmup included; `nuts_sampler=` deprecated in favour of `sampler=`; sampler conformance checks. | M3, M4 | The deprecated `nuts_sampler="nutpie"` and `sampler="nutpie"` produce the same run. The three adapters pass the kit. |
-| **M6** Population tier and SMC | `Comm` (inline and process), consistent cuts, ChEES, and DEMetropolis moved off `PopulationStepper`. `SMCSampler` on `ProcessSampler`'s worker pool, with `sample_smc` as a wrapper. | M4 | `sample_smc` results match legacy, and an SMC run resumed after `stop()` matches an uninterrupted one. DEMetropolis matches the target where legacy is biased, such as the variance of `Normal(0, 1)` with 3 chains (see [What PyMC does today](#what-pymc-does-today)). Runs with 1, 2 and 3 shards agree. |
+| **M6** Population tier and SMC | `Comm` (inline and process), consistent cuts, ChEES, and DEMetropolis moved off `PopulationStepper`. `SMCSampler` on PyMC's runners, with `sample_smc` as a wrapper. | M4 | `sample_smc` results match legacy, and an SMC run resumed after `stop()` matches an uninterrupted one. DEMetropolis matches the target where legacy is biased, such as the variance of `Normal(0, 1)` with 3 chains (see [What PyMC does today](#what-pymc-does-today)). Runs with 1, 2 and 3 shards agree. |
 | **M7** API version bump | Consolidate the classes and API, and bump `API_VERSION = 1`. | All previous | Have internal agreement on the API. |
 | **M8** Plugin documentation and pymc-bart | A guide for developers who want their library to work with PyMC: when to provide a `Step` and when a `Sampler`, the contracts each must meet, entry points, checkpoint codecs, dispatching on `API_VERSION`, and running the conformance kit in their own CI. pymc-bart ported to the plugin interface, together with its maintainers, as the first external `Step`. | M5 for the port; M7 for the guide | The guide documents `API_VERSION = 1`, and its examples run in PyMC's CI. pymc-bart samples through the new stack with no BART-specific code in PyMC, passes the kit, matches the current pymc-bart's results, and its runs can be stopped and resumed. |
 | *Not included, but made possible for the future* | A thread-based sampler (free-threaded Python); loops lowered to JAX or numba; blackjax's kernels as `Step`s; one SMC run split across workers; mixing chain and population steps in one compound; steps that change the model during a run; automatic, model-tuned step assignment. | — | — |
@@ -185,98 +1326,14 @@ The pymc-bart port is the first external `Step`, and the first real test of the 
 - **A model that reads the sampler's output.** Posterior predictive sampling of a BART variable reads the trees from the op (`BARTRV.rng_fn`). So the port has to decide how `sample_posterior_predictive` finds them in the result instead.
 - **A plugin's block inside a compound step.** BART's step usually runs next to NUTS, which samples the model's other variables.
 
-## What we gain
-
-### 1. An extension path that needs no change to PyMC
-
-A developer can write either of two things in their own package:
-
-- a `Step`: one transition, which PyMC's samplers run;
-- a `Sampler`: the setup and the whole loop of a run, such as an external library's. It reuses PyMC's compilation, initialization, storage and monitors.
-
-They declare an entry point in their own package like:
-
-```toml
-[project.entry-points."pymc.samplers"]
-my_package = "my_package.pymc_adapter:MyPackageSampler"
-
-[project.entry-points."pymc.steps"]
-my_package-step = "my_package.pymc_adapter:MyPackageStep"
-```
-
-and `pymc.sample(..., sampler="my_package")` runs it.
-
-As a result:
-
-- PyMC no longer hard-codes `nuts_sampler: Literal["pymc", "nutpie", "numpyro", "blackjax"]`.
-- Integration code stops accumulating in `pymc/sampling/mcmc.py`.
-- A conformance kit tells authors whether their implementation honours the contracts.
-
-This gives us something completely new: **a way for the community to build their own PyMC sampling extensions, and use our models without having to write any translation code**. It's almost as numpy's array interface that lets other libraries define their concrete backends.
-
-### 2. Initialization and adaptation that compose and are validated
-
-Today, `init="jitter+adapt_full"` fuses an initialization method and an adaptation scheme into one string, and adaptation is hard-wired inside `BaseHMC.astep` and `QuadPotentialDiagAdapt.update`.
-
-In the new design, initialization strategies, adapters and phases are separate objects. A schedule such as diagonal -> strongly regularized dense -> full dense is just a list of phases. These combinations are rejected before sampling starts whenever:
-
-- an adapter targets a parameter the step doesn't have.
-- an adapter reads a signal the step doesn't emit.
-- adaptation is left running during recorded draws without a validity guarantee.
-
-### 3. Validated arguments
-
-Each step declares:
-
-- the typed state it carries.
-- the compiled bundle it needs.
-- the parameters it exposes for tuning.
-- the space it works in: transformed or not, gradient-based or not, continuous or discrete.
-
-Steps and samplers take their configuration as typed constructor arguments, and **a setting that the chosen step or sampler can't use raises**. It is never ignored, and never only warned about. Examples: `cores=4` with `InlineSampler` and four chains, a custom schedule with a sampler that runs its own warmup, `backend="jax"` with a sampler that only compiles with numba.
-
-A mismatch is an error at setup, not NaNs or divergences halfway through a run.
-
-### 4. A `pymc.sample` that stops growing
-
-New functionality arrives as components (`step`, `init`, `schedule`, `sampler`, `storage`, `monitor`) instead of more keyword arguments. The existing arguments that a component supersedes are deprecated: during the deprecation period they are translated into components with a warning naming the replacement, and then they are removed. What stays is a small set of settings that every step and sampler shares, such as `draws`, `chains` and `random_seed`.
-
-### 5. Non-blocking sampling, with `pymc.sample` still blocking
-
-`pymc.sample` keeps its current behaviour: it blocks until sampling finishes and returns the same kind of result as today, a `DataTree`.
-
-The non-blocking alternative is `start_sampling`. It takes the same arguments and immediately returns a `RunHandle`, which offers progress, pause, resume, graceful stop, cancel and checkpoint. `sample_async` awaits the same handle.
-
-One handle type covers both PyMC's samplers and external ones, and each sampler declares which controls it supports.
-
-### 6. Better monitoring, and resumable sampling
-
-Step states are explicit, serializable and self-contained, RNG included. Every storage persists them, so a run can be resumed later: after a deliberate stop, from a returned `DataTree`, or after a crash, from the last checkpoint in durable storage.
-
-Monitors receive typed events and declared statistics instead of per-step callbacks. Progress display and logging become pluggable, and stopping early, for example at an ESS target, is a stop condition of the schedule. In a non-interactive session, such as a batch job, the default monitor writes progress to a file instead of drawing a progress bar nobody sees.
-
-### 7. Cross-chain methods as first-class citizens
-
-ChEES-style pooled adaptation, ensemble samplers and tempering share one population contract with explicit collective communication. This replaces the $O(\text{chains}^2)$ broadcast in `PopulationStepper`. SMC becomes a sampler of its own, `SMCSampler`, which shares PyMC's worker processes, storage, monitors and checkpoints. This replaces `pymc.smc`'s separate machinery, and makes SMC runs resumable.
-
-### Out of scope for now
-
-- Thread-based samplers. v1 parallelism is process-based; see [Threads: not supported in v1](#threads-not-supported-in-v1).
-- Compound steps that mix chain-level and population-level steps.
-- Loops lowered to JAX or numba. The design leaves room for them; see the last section.
-- Splitting one SMC run's particles across workers. `SMCSampler` runs each chain in one process, as today; see [SMC](#smc).
-- blackjax's kernels as `Step`s. In v1, `BlackjaxSampler` runs its whole loop, as `nuts_sampler="blackjax"` does today. Its kernels could later run as steps, in a step sampler that loops in JAX; see [Plugins](#what-an-external-library-provides).
-- Steps that change the model during a run. The contracts don't rule them out; see [Models that change during a run](#models-that-change-during-a-run).
-- **Automatic, model-tuned step assignment.** This would be an expert system that recognizes patterns in a model (conjugate priors, rewritable structure, blocks with a specialized Gibbs update) and builds a step tuned to that model. Users compose steps by hand, as they do today. Such a system would sit where `assign_steps` sits and return an ordinary `CompoundStep`, so nothing downstream would change.
-
 ## How the pieces fit
 
 ```
                             user code
                                 │  pymc.sample (blocking) / start_sampling / sample_async
                                 ▼
-     arguments ──► SampleRequest ──► Sampler: sampler=, else the step's default
-                                │
+     arguments ──► SampleRequest, and the Sampler: sampler=, with the algorithm's settings; else StepSampler()
+                                │  for_run: PyMC's samplers choose their runner from cores and chains
 ┌──────────────────── Sampler.setup, in the calling process ─────────────────────┐
 │ validate first: a step sampler checks its Schedule against its Step            │
 │ prepare, shared by every sampler:                                              │
@@ -286,12 +1343,13 @@ ChEES-style pooled adaptation, ensemble samplers and tempering share one populat
 │ other samplers: what their library needs, e.g. nutpie's compiled model         │
 └───────────────────────────────────┬────────────────────────────────────────────┘
                                     │ RunSpec: StepRunSpec, SMCRunSpec, NutpieRunSpec, ...
-                                    ▼
+                                    ▼ in a PreparedRun, from setup_sampling; its start() calls storage.begin, then
 Sampler.start(spec, storage, monitor) ──► RunHandle  (progress, pause, stop, cancel, result)
-   a step sampler runs the canonical loop for each chain, or each group of coupled chains:
+   StepSampler runs the canonical loop for each chain, or each group of coupled chains,
+   on its runner: in the calling thread (InlineRunner) or in worker processes (ProcessRunner):
      state, stats, signals = step.transition(state, bundle)
      adapters turn signals into new params
-   any other sampler runs its own loop: SMC's stages, or a library's
+   any other sampler runs its own loop: SMC's stages, on the same runners, or a library's
    either way, each chain's ChainRecorder (or each shard's) sends
      RawDraws ──► bundle.postprocess ──► DrawBatch ──► ChainWriter.write, one batch at a time
      events   ──► Monitor
@@ -306,118 +1364,62 @@ Sampler.start(spec, storage, monitor) ──► RunHandle  (progress, pause, sto
 | `Adapter` | Tunes one parameter field from the step's signals | PyMC, users |
 | `Phase`, `Schedule` | Which adapters run, for how long, and whether the draws count as warmup | PyMC (defaults), users |
 | `StopCondition` | When a phase ends: iterations, ESS, wall-clock time | PyMC, users |
-| `Sampler` | Sets up a run (`setup` → `RunSpec`) and runs its loop: inline, in processes, or inside an external library | PyMC; extension authors |
+| `Sampler` | Holds an algorithm and all its settings; sets up a run (`setup` → `RunSpec`) and runs its loop, on a runner or inside an external library | PyMC; extension authors |
+| `Runner` | Where PyMC's samplers run their chains: in the calling thread or in worker processes. It drives each chain's generator and implements the controls | PyMC |
 | `RunSpec` | Everything a run needs, as `setup` returns it. Every sampler's spec extends one base class, which storage and monitors read | sampler author |
 | `RunHandle` | The user's view of a running sampler | sampler |
 | `ChainRecorder` | Carries the draws of one chain, or of a shard's chains, to storage, and their events to the monitor, the same way for every sampler | PyMC |
 | `RawDraws`, `DrawBatch` | A batch of one chain's consecutive draws: as the sampler emits it, and after postprocessing, as storage writes it | sampler; bundle |
 | `Storage`, `Monitor` | Where draws and checkpoints go; how progress is reported | PyMC, users |
 
-## `pymc.sample`
-
-### Backwards compatibility
-
-**What stays the same**
-
-- **`pymc.sample` is blocking and synchronous.** It returns when sampling has finished, with no event loop or handle involved, and Ctrl+C stops the run as it does today.
-- **It returns the same kind of result as today:** a `DataTree`, the storage's `result()`. A storage passed as `storage=` is filled in place, so a user who wants the storage object keeps a reference to it (see [Storage](#storage)). Every storage subclasses one `Storage` base class and meets one contract, so code that consumes the result doesn't depend on which storage produced it.
-
-**What changes**
-
-- **Arguments that a component supersedes are deprecated.** Examples: `nuts_sampler` (now `sampler`), `trace` and `idata_kwargs` (now `storage`), `callback` (now `monitor`), and step keyword arguments such as `target_accept` (now the step's constructor). [What happens to each existing argument](#what-happens-to-each-existing-argument) lists them all.
-- **During the deprecation period**, one translation function turns them into components and emits a `FutureWarning` naming the replacement. After that they are removed.
-- **`return_inferencedata=False` and `MultiTrace` go away** together with the arguments that select them.
-
-**What is checked**
-
-- **Adding the new names can't break existing code.** Today an unrecognised keyword ends up in `step_kwargs`, and `assign_step_methods` raises `ValueError` for it (`pymc/sampling/mcmc.py:239-250`). So no working code passes any of the new names.
-- **Disagreement is an error.** Passing an argument together with the component that supersedes it fails when they disagree, for example `cores=4` with `sampler=ProcessSampler(cores=2)`.
-- **A setting the chosen step or sampler can't use raises** (see [Validated arguments](#3-validated-arguments)). The translation function decides once which component each setting goes to. Each sampler declares which arguments it uses (`accepts`), and `start_sampling` rejects the rest before setup (see [The sampler contract](#the-sampler-contract)).
-
-### Signature
-
-```python
-def sample(
-    draws: int = 1000,
-    *,
-    tune: int | None = None,                   # None → each step's default, as today
-    chains: int | None = None,
-    cores: int | None = None,                  # the most chains run at once; chooses PyMC's default sampler
-    random_seed: RandomState = None,
-    progressbar: bool | ProgressBarOptions = True,   # shorthand for the default monitors
-    model: Model | None = None,
-    step: Step | BlockedStep | Sequence[Step | BlockedStep] | None = None,  # legacy steps run via LegacyStep
-    sampler: Sampler | str | None = None,
-    initvals: StartDict | Sequence[StartDict | None] | None = None,
-    init: InitStrategy | None = None,          # a stage or a pipeline; None → step.default_init(); strings are deprecated
-    schedule: Schedule | None = None,
-    storage: Storage | None = None,
-    monitor: Monitor | Sequence[Monitor] | None = None,
-    model_transform: Callable[[Model], Model] | None = None,
-    backend: str | None = None,                # PyTensor backend of the compiled bundle
-    compile_kwargs: dict | None = None,
-    **deprecated,                              # superseded arguments: translated with a FutureWarning;
-                                               # any other name raises TypeError
-) -> DataTree:                                 # storage.result()
-    return start_sampling(...same arguments...).result()     # blocks; re-raises errors; Ctrl+C → stop()
-
-
-def start_sampling(...same arguments...) -> RunHandle:          # the non-blocking alternative
-    ...
-
-
-async def sample_async(...same arguments...) -> DataTree:
-    return await start_sampling(...same arguments...).wait_async()
-```
-
-- **`sample` is exactly `start_sampling(...).result()`.** There is one implementation, so the blocking and non-blocking paths can't drift apart.
-- **`draws` and `tune` only feed the default schedule, `default_schedule(step, tune, draws)`.** `tune=None` resolves to the step's `default_tune`. A compound step takes the largest of its blocks', as `get_default_tune_steps` does today (`pymc/sampling/mcmc.py:128`).
-- **Settings that only feed the default schedule can't be combined with an explicit one.** Passing a `schedule` together with `draws` or `tune` is an error. So is passing it together with a step that sets an adaptation setting, such as `pm.NUTS(target_accept=0.9)` (see [Steps](#the-contract)). They are never silently ignored.
-- **`backend` and `compile_kwargs` become compile options once**, through `resolve_backend_compile_kwargs` (`pymc/pytensorf.py:918`) as today, and go to `Bundle.build`. An external sampler that compiles the model itself declares which backends it accepts, and raises for any other.
-- **`cores` stays.** It is the most chains that run at once. Without `sampler=`, it chooses PyMC's sampler as today: `ProcessSampler` when `cores > 1` and `chains > 1`, otherwise `InlineSampler` (see [PyMC's samplers in v1](#pymcs-samplers-in-v1)). With `sampler=`, it goes to that sampler, which must accept it.
-- **`progressbar` is kept as a shorthand** for the default monitors, because nearly every call uses it. Whether it stays permanently is an open question.
+## How `start_sampling` runs a request
 
 ### Body
 
-`start_sampling` chooses the sampler, and the sampler does the rest. It never needs to know what a step is.
+`setup_sampling` chooses the sampler, and the sampler does the rest. It never needs to know what a step is. `start_sampling` is `setup_sampling(...).start()` (see [Setting up and starting separately](#setting-up-and-starting-separately)).
 
 ```python
-def start_sampling(draws=1000, *, model=None, **arguments) -> RunHandle:  # We will standardize the **arguments during the implementation and avoid kwarg unpacking
+def setup_sampling(draws=1000, *, model=None, **arguments) -> PreparedRun:  # We will standardize the **arguments during the implementation and avoid kwarg unpacking
     model = modelcontext(model)
 
-    # 0. Turn shorthands and deprecated arguments (with a FutureWarning) into components;
-    #    raise on conflicts with explicit components
+    # 0. Turn shorthands and deprecated arguments (with a FutureWarning) into components, such as
+    #    step= into sampler=StepSampler(step=...); raise on conflicts with explicit components
     request = request_from_arguments(model, draws=draws, **arguments)     # → SampleRequest
 
     # 1. Resume: storage that already holds a run supplies everything except the model
     if request.storage is not None and (stored := request.storage.resume()) is not None:   # locks; drops later draws
-        reject_conflicts(stored, request)
+        reject_conflicts(stored, request)           # also a sampler that sets the algorithm's settings
         sampler = resolve_sampler(request.sampler or stored.run.sampler_name)
         checkpoint = stored.decode(sampler.checkpoint_codec)   # raises for another sampler's format
         spec = sampler.resume(model, checkpoint)    # rebuilds the bundle; checks its fingerprint
-        storage = request.storage
+        sampler = sampler.for_run(request.cores, spec.chains)  # the runner may differ from the first run's
+        storage, resumed = request.storage, True
     else:
-        # 2. The sampler: sampler=, else the step's default, else PyMC's default; both defaults use cores and chains
-        sampler = (
-            resolve_sampler(request.sampler) if request.sampler is not None   # str → plugin registry (see "Plugins")
-            else request.step.default_sampler(request.cores, request.chains) if request.step is not None
-            else default_step_sampler(request.cores, request.chains)          # as today; see "PyMC's samplers in v1"
-        )
+        # 2. The sampler: sampler=, else PyMC's StepSampler(); a name goes through the plugin registry
+        sampler = resolve_sampler(request.sampler if request.sampler is not None else StepSampler())
         reject_unaccepted(request, sampler.accepts)   # raises for an argument the sampler doesn't use
         request = request.replace(chains=request.chains or sampler.default_chains(request.cores))
+        sampler = sampler.for_run(request.cores, request.chains)   # PyMC's samplers choose their runner, as today
 
         # 3. The sampler's setup: validation, compilation, initialization, the starting states
         spec = sampler.setup(model, request)
-
-        # 4. Output
-        storage = request.storage or default_storage(model, spec.bundle.space)
-        storage.begin(spec, RunRecord(sampler.name, spec.bundle.fingerprint, sampler.record(spec)))
+        storage, resumed = request.storage or default_storage(model, spec.bundle.space), False
 
     monitor = request.monitor if request.monitor is not None else default_monitors(request.progressbar, storage)
-    return sampler.start(spec, storage, monitor)
+    return PreparedRun(sampler, spec, storage, monitor, resumed)
+
+
+class PreparedRun:
+    def start(self) -> RunHandle:
+        # 4. Output: a resumed run's storage already holds its record
+        if not self.resumed:
+            self.storage.begin(
+                self.spec, run_record(self.sampler, self.spec)
+            )
+        return self.sampler.start(self.spec, self.storage, self.monitor)
 ```
 
-PyMC's samplers share one `setup`, `StepSampler.setup`. Its other methods are in [The sampler contract](#the-sampler-contract).
+PyMC's MCMC sampler is `StepSampler`. Its settings are the algorithm's, and its `setup` reads them from `self`, and only the settings every algorithm shares from the request. Its other methods are in [The sampler contract](#the-sampler-contract).
 
 ```python
 class StepSampler(Sampler[StepRunSpec, ControlPoint]):
@@ -425,19 +1427,19 @@ class StepSampler(Sampler[StepRunSpec, ControlPoint]):
 
     def setup(self, model, request):
         # 1. The step
-        step = request.step or self.default_step(model)   # assign_steps(model) for PyMC's samplers
+        step = self.step or self.default_step(model)      # assign_steps(model) for PyMC's samplers
         self.check_step(step)                             # raises for a step this sampler can't run
 
         # 2. Schedule, validated before anything that takes a while: compilation, then
         #    initialization (ADVI, Pathfinder). It needs the step and the init strategy, not the bundle.
-        init = with_root(request.init or step.default_init(), initvals=request.initvals)   # SupportPoint() first if missing
-        if request.schedule is None:
+        init = with_root(self.init or step.default_init())   # SupportPoint() first if missing
+        if self.schedule is None:
             schedule = default_schedule(step, tune=request.tune, draws=request.draws)
         else:
             # Raises if draws= or tune= was passed (request.given), or a block sets an
             # adaptation setting, such as NUTS(target_accept=0.9)
             reject_schedule_conflicts(request, step)
-            schedule = request.schedule
+            schedule = self.schedule
         # Raises for an adapter that doesn't fit the step, the initialization or the sampler,
         # and for a phase without a bound (see "Validation")
         check_schedule(schedule, step, init, self.capabilities)
@@ -516,117 +1518,8 @@ def prepare(model, request, *, Bundle, vars=None, requirements, init, per_chain=
 The flow is the same for PyMC's samplers and for external libraries. Only `setup` and `start` differ.
 
 - **A library whose transitions PyMC's samplers can run provides `Step`s.** If it wants to run them in its own loop as well, it also provides a step sampler. No library does this in v1.
-- **A library that runs its whole loop, such as nutpie, numpyro or blackjax, provides only a `Sampler`**, with its own `RunSpec`. Its `setup` calls `prepare` with its own bundle and requirements, so `initvals`, `model_transform` and `random_seed` work as they do with PyMC's samplers. See [Plugins: external steps and samplers](#plugins-external-steps-and-samplers).
-- So `pm.sample(sampler="nutpie")` and the deprecated `pm.sample(nuts_sampler="nutpie")` resolve to the same run. `pm.sample(sampler="nutpie", step=...)` raises, because nutpie's sampler doesn't accept a step.
-
-### What happens to each existing argument
-
-| Existing argument | Status | Becomes |
-|---|---|---|
-| `draws`, `tune` | kept | the default schedule, `default_schedule(step, tune, draws)` |
-| `chains`, `random_seed`, `model`, `backend`, `compile_kwargs` | kept | settings shared by every step and sampler |
-| `initvals` | kept | the root of the initialization pipeline: `SupportPoint(initvals=...)` |
-| `step` | kept | the `Step`; legacy `BlockedStep`s are wrapped in `LegacyStep` |
-| `cores` | kept | the most chains run at once. Without `sampler=`, it chooses PyMC's sampler as today: `ProcessSampler` when `cores > 1` and `chains > 1`, otherwise `InlineSampler`. Any other sampler must accept it, or it raises |
-| `progressbar` | kept, as a shorthand | shapes the default monitors: `False` leaves out the progress bar or file, and a string such as `"combined"` configures the bar (see [Monitors](#monitors)) |
-| `init` | kept; strings deprecated | an `InitStrategy` or a pipeline of them; a string becomes an initialization plus NUTS's `mass_matrix_adapter` (table below) |
-| `**kwargs` for steps (`target_accept`, `nuts={...}`) | deprecated | the step's constructor: `step=pm.NUTS(target_accept=0.9)` |
-| `n_init`, `jitter_max_retries` | deprecated | the init stages' arguments: `ADVI(n=...)`, `SupportPoint(jitter=True, max_retries=...)` |
-| `nuts_sampler`, `nuts_sampler_kwargs` | deprecated | `sampler="nutpie"`, or another library's name; the adapter turns `nuts_sampler_kwargs` into its sampler's arguments (`NutpieSampler(...)`, `BlackjaxSampler(...)`) |
-| `mp_ctx`, `blas_cores` | deprecated | `ProcessSampler(mp_ctx=..., blas_cores=...)` |
-| `progressbar_theme`, `quiet`, `callback` | deprecated | monitors: `ProgressBarMonitor(theme=...)`; `quiet=True` leaves out `LogMonitor`; `CallbackMonitor(fn)` |
-| `compute_convergence_checks` | deprecated | whether the run report includes convergence checks (`RunReport.convergence`) |
-| `trace`, `var_names`, `discard_tuned_samples`, `keep_warning_stat`, `idata_kwargs` | deprecated | the storage: `ZarrStorage(...)` in place of `trace=ZarrTrace(...)`, otherwise `DataTreeStorage(var_names=..., ...)` |
-| `return_inferencedata` | deprecated, then removed along with `MultiTrace` | — |
-
-The translation has a few known pitfalls, each of which gets its own test: array-like `random_seed` values, `tune=None` resolving to each step's default, and forwarding `backend` to external samplers.
-
-With M2, each deprecated `init` string becomes an initialization and a value for NUTS's `mass_matrix_adapter` adaptation setting, as in the table below. NUTS's default schedule always also has `DualAveraging` for the step size. The adapters are shown without their bindings, which come from the presets in `hmc` (see [Adapters](#adapters)). Without M2, the strings keep going through today's `init_nuts` until they are removed.
-
-| `init=` today | Initialization | NUTS's `mass_matrix_adapter` |
-|---|---|---|
-| `"adapt_diag"` | `SupportPoint()` | `WindowedDiag()` (today's foreground/background window scheme) |
-| `"jitter+adapt_diag"` (`"auto"`) | `SupportPoint(jitter=True)` | `WindowedDiag()` |
-| `"jitter+adapt_diag_grad"` | `SupportPoint(jitter=True)` | `WindowedDiagGrad()` (today's `QuadPotentialDiagAdaptExp`) |
-| `"advi+adapt_diag"` | `SupportPoint() >> ADVI(n=200_000)` | `WindowedDiag(from_approx=True)`, seeded from the ADVI approximation |
-| `"advi"`, `"advi_map"` | `SupportPoint() >> ADVI()`, `SupportPoint() >> MAP() >> ADVI()` | `False`: a fixed diagonal inverse mass matrix from the initialization result |
-| `"map"`, `"jitter+map"` | `SupportPoint() >> MAP()`, `SupportPoint(jitter=True) >> MAP()` | `False`: a fixed dense one, the inverse of the Hessian at the MAP |
-| `"adapt_full"`, `"jitter+adapt_full"` | `SupportPoint()`, `SupportPoint(jitter=True)` | `WindowedFull()` |
-
-These reproduce today's starting points, with one deliberate difference. Today's ADVI-based inits ignore `initvals`: `pm.fit` starts from the model's default initial point (`pymc/variational/opvi.py:777`), and the starting points computed before it are discarded. In the new pipelines ADVI starts from the root, so it uses `initvals` when they are given.
-
-### Blocking, non-blocking and resuming
-
-```python
-# As today: blocks until done and returns a DataTree
-idata = pm.sample(1000, tune=1000, chains=4, step=pm.NUTS(target_accept=0.9))
-
-# The non-blocking alternative: same arguments, returns immediately
-handle = pm.start_sampling(1000, chains=4, storage=ZarrStorage("run.zarr", checkpoint_every=100))
-handle.progress()        # per chain: iteration, phase, selected stats
-handle.pause(); handle.resume()
-handle.stop()            # graceful: stops at a consistent point, keeps draws, saves states
-idata = handle.result()  # blocks; re-raises worker errors
-
-# From a coroutine, e.g. in a Jupyter cell or a web server
-idata = await pm.sample_async(1000, chains=4)
-
-# Later, possibly in a new Python process, even after a crash: continue from the last checkpoint
-idata = pm.sample(storage=ZarrStorage("run.zarr"))
-
-# The returned DataTree carries the sampler state too, so a stopped run continues from its result,
-# also after it was saved to disk and loaded again
-idata = pm.sample(storage=DataTreeStorage.from_datatree(idata))
-
-# A finished run that needs more draws: every chain continues from its end
-idata = pm.extend(ZarrStorage("run.zarr"), draws=1000)
-```
-
-### Extending a finished run
-
-A finished run can go on with more draws, for example when its ESS turns out too low. `extend` reopens the run, appends phases to its schedule, and continues every chain from where it ended:
-
-```python
-def start_extending(
-    storage: Storage,
-    draws: int | None = None,                    # one sampling phase of this many draws...
-    *,
-    schedule: Schedule | None = None,            # ...or these phases; exactly one of the two
-    model: Model | None = None,
-    sampler: Sampler | None = None,              # a configured instance of the recorded sampler
-    monitor: Monitor | Sequence[Monitor] | None = None,
-    progressbar: bool | ProgressBarOptions = True,
-) -> RunHandle:
-    model = modelcontext(model)
-    stored = storage.reopen()                    # a finished run only; takes the lock
-    sampler = resolve_sampler(sampler or stored.run.sampler_name)   # an instance must have the recorded name
-    checkpoint = stored.decode(sampler.checkpoint_codec)
-    spec = sampler.resume(model, checkpoint)     # rebuilds the bundle; checks its fingerprint
-    phases = schedule if schedule is not None else [
-        Phase(next_extension_name(spec.schedule), (), Iterations(draws), warmup=False)   # "extend-1", "extend-2", ...
-    ]
-    spec = sampler.extend(spec, phases)          # checks the phases and appends them
-    storage.extend(spec, RunRecord(sampler.name, spec.bundle.fingerprint, sampler.record(spec)))
-    monitor = monitor if monitor is not None else default_monitors(progressbar, storage)
-    return sampler.start(spec, storage, monitor)
-
-
-def extend(...same arguments...) -> DataTree:
-    return start_extending(...same arguments...).result()
-```
-
-- **The step, the initialization and the seeds come from the run record**, so `extend` takes none of them. `sampler=` lets the user pass a configured instance, such as `ProcessSampler(cores=8)`, of the sampler the run recorded.
-- **The appended phases are sampling phases.** In v1, every appended phase has `warmup=False`, so the posterior stays contiguous. They pass the same checks as any schedule, with the run's `InitResult` for an adapter that needs an approximation (see [Validation](#validation)). Their names must be new.
-- **Every chain continues from its end.**
-  - An `"end"` checkpoint means the chain is done only at the schedule's last phase. Once phases are appended, it reads as the end of its phase, so `run_chain` goes on with the first appended phase.
-  - Every sampler's `resume` applies this rule. So a crash during an extended run resumes as usual, because `resume` reads the extended schedule from the run record.
-- **The draws are the ones a longer run would have produced.** Each chain's RNG is in its state, and its end checkpoint holds the state its last phase ended with. So extending a run by 1,000 draws gives the same draws as a run whose schedule had the extra phase from the start.
-- **Which runs can be extended:**
-  - Every chain ended its schedule, so the status is `"finished"`. A stopped run is resumed instead (see [Blocking, non-blocking and resuming](#blocking-non-blocking-and-resuming)).
-  - The sampler implements `extend`, and so `resume`. PyMC's step samplers do; `SMCSampler` doesn't (see [SMC](#smc)).
-  - The step is `extendable`. A chain's end checkpoint holds `step.finalize(state)`, which is the state itself for most steps. A step whose `finalize` changes the state sets `extendable = False`. A chain whose step `is_finished` also can't go on.
-- **Storage grows between runs, never during one.** `reopen` takes the lock and raises unless the run is finished. `extend` rewrites the run record with the extended schedule, grows each chain's arrays by the appended phases' bounds, and marks the run `"running"`. Both run in the calling process before any chain starts. The appended draws continue the `draw` dimension.
-- **The report is replaced at the end.** `finalize` stores a new `RunReport`: its draws per phase include the appended phases, its sampling time adds up both runs, and its convergence checks cover every draw.
+- **A library that runs its whole loop, such as nutpie, numpyro or blackjax, provides only a `Sampler`**, with its own `RunSpec`. Its `setup` calls `prepare` with its own bundle and requirements, so its initialization, `model_transform` and `random_seed` work as they do with PyMC's samplers. See [Plugins: external steps and samplers](#plugins-external-steps-and-samplers).
+- So `pm.sample(sampler="nutpie")` and the deprecated `pm.sample(nuts_sampler="nutpie")` resolve to the same run. `pm.sample(sampler="nutpie", step=...)` raises, because the deprecated `step=` can't be combined with `sampler=`, and nutpie's sampler has no step setting anyway.
 
 ## Steps
 
@@ -712,7 +1605,7 @@ A parallel hierarchy avoids both problems:
 What it can't do:
 
 - It can't take adapters from a schedule.
-- It relies on the sampler giving each chain its own copy of the object. `ProcessSampler` does that. `InlineSampler` advances its chains round-robin, so it saves and restores `sampling_state` whenever it switches chains, as `_sample_many` does today once per chain.
+- It relies on the runner giving each chain its own copy of the object. `ProcessRunner` does that. `InlineRunner` advances its chains round-robin, so it saves and restores `sampling_state` whenever it switches chains, as `_sample_many` does today once per chain.
 
 ### The contract
 
@@ -737,8 +1630,6 @@ class Step(ABC, Generic[StateT, BundleT, ParamsT, SignalsT]):
     def default_params(self, bundle: BundleT, init_result: InitResult) -> ParamsT: ...
     def default_init(self) -> InitStrategy: ...                        # a stage or a pipeline
     def default_adapters(self) -> tuple[Adapter | OnBlock, ...]: ...   # bound to this step's own fields
-    def default_sampler(self, cores: int | None, chains: int | None) -> StepSampler:
-        return default_step_sampler(cores, chains)       # today's choice; see "PyMC's samplers in v1"
 
     # Sampling: pure functions of (state, bundle); a population step's transition also takes comm
     def init(self, state: StateT, bundle: BundleT) -> StateT: ...
@@ -873,7 +1764,7 @@ schedule = [
           Iterations(1000)),
     Phase("sample", (), Iterations(1000), warmup=False),
 ]
-pm.sample(step=CompoundStep((nuts, rw)), schedule=schedule)
+pm.sample(sampler=pm.StepSampler(step=CompoundStep((nuts, rw)), schedule=schedule))
 ```
 
 - **A block is named by its step object.** For a compound you didn't build, such as one from `assign_steps`, `step.block_of("mu")` returns the block that samples `mu`. Every variable is in exactly one block, so the lookup is unambiguous.
@@ -1022,11 +1913,11 @@ A resume needs four things: the step states, the position in the schedule (phase
    - PyMC's own classes register when PyMC is imported.
    - Every subclass of a PyMC base class (`Step`, `StepState`, `Param`, `Adapter`, `StopCondition`, `Covariance`, …) registers when its class statement runs.
    - Any other dataclass used in a state registers with the `@pymc.recordable` decorator.
-2. **A `pymc.steps` entry point of that name**, resolved under the same rules as samplers (see [Security](#security-protecting-entry-points-from-hijacking)). Loading it imports the plugin's package, which registers the plugin's other classes, such as its adapters.
+2. **A `pymc.steps` or `pymc.adapters` entry point of that name**, resolved under the same rules as samplers (see [Security](#security-protecting-entry-points-from-hijacking)). Loading it imports the plugin's package, which registers the plugin's other classes. So a package that provides adapters but no steps declares them in `pymc.adapters`.
 3. **Otherwise, resume raises**, naming the class and asking the user to import the module that defines it.
 
 - **A class's registry name is its `registry_name`, if it declares one, and otherwise `module:qualname`.**
-  - A plugin's step declares the name of its entry point.
+  - A plugin's step or adapter declares the name of its entry point.
   - A class defined in a notebook is `__main__:MyStep`, so a run can be resumed from another notebook once that notebook defines the class too.
 - **Names are unique.** Defining a second class under a name that is already registered raises, and PyMC's names can't be taken, as with samplers.
 
@@ -1252,7 +2143,8 @@ class ModelBundle(CompiledBundle):         # for stages that compile their own g
   - `initvals` can be one dict or one per chain, as today. With one per chain, the i-th point drawn uses the i-th chain's values, and drawing more points than there are chains raises.
 - `PriorDraw()` draws from the prior instead, in the step's space. `SMCSampler` starts from it, with a population per chain, and raises at setup for any other pipeline, because tempering assumes the particles come from the prior. `PriorDraw()` itself raises at setup for a model whose prior can't be drawn from, for example one with a `Flat` variable.
 - Both compile from the model, because `initvals` and per-variable choices such as `initval="prior"` change the graph. Their `Bundle` is `ModelBundle`.
-- A pipeline that doesn't start with a root gets `SupportPoint()` put in front of it. `pymc.sample(initvals=...)` sets that root's `initvals`; passing them both to `pymc.sample` and to an explicit root raises.
+- A pipeline that doesn't start with a root gets `SupportPoint()` put in front of it.
+- **Initial values are only ever a root's setting.** No sampler has an `initvals` setting of its own. The deprecated `pymc.sample(initvals=...)` puts them on the root of the initialization that the call would have used (see [What happens to each existing argument](#what-happens-to-each-existing-argument)).
 
 ### Later stages
 
@@ -1271,10 +2163,10 @@ class ModelBundle(CompiledBundle):         # for stages that compile their own g
 ```python
 nuts, mh = pm.NUTS(vars=[mu, sigma]), pm.Metropolis(vars=[k])
 init = SupportPoint(jitter=True) >> CompoundInit({(mu, sigma): Pathfinder(num_paths=4)})
-pm.sample(step=CompoundStep((nuts, mh)), init=init)
+pm.sample(sampler=pm.StepSampler(step=CompoundStep((nuts, mh)), init=init))
 ```
 
-- **The sets share one root**, which comes first in the pipeline. So `initvals` work as they do for any pipeline, and each set's pipeline has no root of its own.
+- **The sets share one root**, which comes first in the pipeline. So the root's initial values apply to every set, and each set's pipeline has no root of its own.
 - **Each set's pipeline refines only its variables.** While it runs, the other variables stay at the root's point, as a compound block's do through `cond`. Its stages receive a cache over its variables only (`bundles.restrict(vars)`), so their bundles are built for those variables, and each stage's requirements are checked against them. Variables in no set keep the root's values.
 - **The sets must be disjoint.** A set can also be named by a block of a compound step, as with adapters: `CompoundInit({nuts: Pathfinder()})` covers the variables `nuts` samples.
 - **It returns one distribution over every variable**, in the step's space, so later stages and the final draw work as usual: `... >> CompoundInit(...) >> Jitter(0.1)`.
@@ -1705,7 +2597,7 @@ Each adapter's step is the block its `OnBlock` names, or the step being sampled 
 7. every adapter with `needs_approximation=True` is in the first phase that tunes its hyperparameter, and initialization provides an approximation (`provides_approximation`);
 8. every phase is bounded: `phase.until.max_iterations()` isn't `None` (see [Stop conditions](#stop-conditions)).
 
-Before it, setup rejects an explicit schedule passed together with `draws`, `tune`, or a step or block that sets an adaptation setting. A sampler that runs its own warmup doesn't take a schedule at all. It leaves `schedule` out of its `accepts`, so `start_sampling` rejects a schedule before setup (see [The sampler contract](#the-sampler-contract)).
+Before it, setup rejects an explicit schedule given together with `draws` or `tune`, or with a step or block that sets an adaptation setting. A sampler that runs its own warmup has no schedule setting at all, so a schedule can't reach it (see [The sampler contract](#the-sampler-contract)).
 
 ### Stop conditions
 
@@ -1836,7 +2728,8 @@ class Storage(ABC):
     @abstractmethod
     def begin(self, spec: RunSpec, run: RunRecord) -> None: ...   # a new run
     @abstractmethod
-    def resume(self) -> StoredRun | None: ...            # the run it already holds; None if it holds none
+    def resume(self) -> StoredRun | None: ...            # the run it already holds; None if it holds none;
+                                                         # raises for a run whose sampler saves no checkpoints
 
     # In the calling process, to extend a finished run; the defaults raise
     def reopen(self) -> StoredRun: ...                   # the finished run it holds; raises otherwise
@@ -1874,6 +2767,13 @@ class RunRecord:                             # what begin stores once, for a res
     sampler_name: str
     fingerprint: str                         # the bundle's
     spec: Encoded                            # Sampler.record(spec)
+    checkpoint_format: str | None            # the codec's format; None: the sampler saves no checkpoints
+
+
+def run_record(sampler: Sampler, spec: RunSpec) -> RunRecord:
+    codec = sampler.checkpoint_codec
+    return RunRecord(sampler.name, spec.bundle.fingerprint, sampler.record(spec),
+                     codec.format if codec is not None else None)
 
 
 @dataclass(frozen=True)
@@ -1970,10 +2870,10 @@ The sampler builds the report. The convergence checks need the draws, so they re
 
 | Storage | Replaces | Durable | Workers write to it | Checkpoints |
 |---|---|---|---|---|
-| `DataTreeStorage` (default) | today's in-memory `NDArray` backend and `idata_kwargs` | no | yes, through shared memory, when the bound fits | each chain's latest, as arrays and attributes in a group of the returned `DataTree`; `DataTreeStorage.from_datatree(idata)` resumes from them |
+| `DataTreeStorage` (default) | today's in-memory `NDArray` backend and `idata_kwargs` | no | yes, through shared memory, when the bound fits | each chain's latest, as arrays and attributes in a group of the returned `DataTree`; `DataTreeStorage.from_datatree(dt)` resumes from them |
 | `ZarrStorage(path)` | `trace=ZarrTrace(...)` | yes | yes | each chain's latest, written at every phase end and chain end, every `checkpoint_every` draws, and whenever the run stops or `RunHandle.checkpoint()` is called |
 
-- **`DataTreeStorage` keeps its arrays in shared memory**, allocated at `begin` for the schedule's bound, so `ProcessSampler` workers write their batches to them directly. This is today's shared buffer without the per-draw handshake.
+- **`DataTreeStorage` keeps its arrays in shared memory**, allocated at `begin` for the schedule's bound, so `ProcessRunner` workers write their batches to them directly. This is today's shared buffer without the per-draw handshake.
   - Pages are only backed once written, on Linux and macOS, so the unused part of the bound costs no memory. On Windows, the whole bound counts against the commit limit when the segment is created.
   - Containers often limit shared memory, Docker to 64 MB by default, and writing past the limit kills the worker with `SIGBUS` instead of raising. So `begin` checks that the bound fits in the space available, and otherwise keeps its arrays in the calling process, where the controller writes the batches the workers send (`worker_writes=False`).
   - `finalize` trims the arrays, and the result's arrays are views of the segments, so nothing is copied.
@@ -1988,7 +2888,7 @@ The sampler builds the report. The convergence checks need the draws, so they re
 
 ```python
 storage = ZarrStorage("run.zarr")
-idata = pm.sample(storage=storage)       # idata is storage.result(); storage now holds the run
+dt = pm.sample(storage=storage)       # dt is storage.result(); storage now holds the run
 ```
 
 ### Monitors
@@ -2051,7 +2951,7 @@ class SamplingWarning:
 
 **When and where the methods are called.**
 
-- **Only in the calling process, one call at a time.** A monitor is never pickled. `InlineSampler` calls it from the thread that drives the chains, `ProcessSampler` from its controller thread, and an external sampler from the thread that translates its library's progress (if there is any). A monitor needs no lock for its own state.
+- **Only in the calling process, one call at a time.** A monitor is never pickled. `InlineRunner` calls it from the thread that drives the chains, `ProcessRunner` from its controller thread, and an external sampler from the thread that translates its library's progress (if there is any). A monitor needs no lock for its own state.
 - **The order is fixed.** `on_start` comes first and `on_finish` last, and nothing comes before or after them. Each chain's events come in order: a phase's progress events, then its phase end, then the next phase's. Chains have no order relative to one another.
 - **`on_finish` is always called**, also when the run is stopped, cancelled or fails: `report.status` says which. Only a calling process that dies skips it.
 - **Monitor methods must return quickly.** They run on the thread that drives the chains or forwards their batches, so a slow monitor slows the run.
@@ -2125,230 +3025,9 @@ For example, a progress line in plain text (whether lines are plain text or JSON
 
 External samplers will be the stress test for both the Storage and Monitor contracts. They report at a coarser granularity, they can't honour every control, and they bring their own output formats.
 
-## Samplers
+## How PyMC's samplers run
 
-This is by far the most important design piece of the document. All of the previous sections were tailored with the `Sampler` object in mind, but had to be presented before this, so that the components and division of labour could be easier to grasp. The different components described up until now were meant to split away parts of the MCMC algorithm from the sampling loop itself: `Step`s handle Markov transitions, `Schedule`s handle tuning, `Storage` and `Monitor`s handle the output. What remains, and is the `Sampler`s responsibility, is the loop that builds the chain of draws, and the setup that prepares it.
-
-### What a sampler does
-
-A sampler handles a run in two steps:
-
-- **`setup(model, request)` prepares the run in the calling process**, and returns a `RunSpec`. It validates the arguments, compiles what the run needs and initializes the chains, all before any chain starts.
-- **`start(spec, storage, monitor)` runs it**, and returns a `RunHandle` at once.
-
-`Sampler` is one contract for every sampler, PyMC's and external libraries'. There are two kinds:
-
-- **Step samplers run PyMC `Step`s in the canonical loop**, `run_chain`. They subclass `StepSampler`, which provides their `setup`, so they only differ in where and when the chains run: PyMC's `InlineSampler` in the calling thread, its `ProcessSampler` in worker processes, and possibly future samplers in a compiled JAX loop or on a Dask cluster.
-- **Other samplers run a whole loop of their own**: PyMC's `SMCSampler`, or a library's, such as nutpie's in Rust. They need no `Step`: the algorithm's settings are the sampler's own, and so is any warmup. Each defines its own `RunSpec` subclass, holding whatever its loop needs, such as nutpie's compiled model.
-
-Both kinds build on the same parts, so their output looks the same, and the settings they share mean the same thing with each:
-
-- `prepare` compiles the bundle and initializes the chains (see [Body](#body)).
-- Each chain's `ChainRecorder` carries its draws to storage and its events to the monitor (see [The canonical loop](#the-canonical-loop)).
-
-Every spec extends one base class, and storage, monitors and the run handle read only its fields:
-
-```python
-@dataclass(frozen=True, kw_only=True)
-class RunSpec:                                   # what every sampler's setup returns
-    description: str                             # for log lines and the output's attributes, e.g. "NUTS: [mu, sigma]"
-    bundle: CompiledBundle                       # postprocesses every chain's draws
-    init_result: InitResult                      # positions and approximation from initialization
-    schedule: ResolvedSchedule                   # the phases (see "The canonical loop"); adapters only for step samplers
-    stats: Mapping[str, Stat]                    # every stat the draws carry
-    seeds: tuple[int, ...]                       # one per chain, from prepare
-    checkpoint: Checkpoint[Any] | None = None    # set when resuming
-
-    @property
-    def chains(self) -> int:
-        return len(self.seeds)
-
-
-@dataclass(frozen=True, kw_only=True)
-class StepRunSpec(RunSpec):                      # what StepSampler.setup returns
-    step: Step
-    states: Mapping[tuple[int, ...], StepState]  # the chains a state holds → its starting state:
-                                                 # (ch,) for a chain step, a group's chains for a population step
-    checkpoint: Checkpoint[ControlPoint] | None = None   # narrowed: StepCheckpointCodec decodes it
-```
-
-- **A step sampler sends its spec to its workers, so a `StepRunSpec` must pickle whole.** Pickle is only used between the calling process and its own workers, never in what storage keeps.
-- **Storage records the spec as the sampler encodes it** (`Sampler.record`; see [Serialization, checkpoints and resume](#serialization-checkpoints-and-resume)).
-  - By default, `record` encodes the base fields, with the bundle's fingerprint in place of the bundle. A sampler that resumes adds its own fields: `StepSampler` adds the step and the starting states.
-  - The sampler's `resume` rebuilds the spec from that record, with a fresh bundle whose fingerprint must match.
-  - A field that isn't recorded, such as nutpie's compiled model, is rebuilt by `resume`, or its sampler doesn't resume.
-
-For a step sampler, running the chains is split into two areas of influence:
-
-- **How a chain is supposed to run:** PyMC prescribes what we call the canonical loop, `run_chain`: complete the step's state, run adapters, detect some phase stop conditions, fix the tuned values, and save a checkpoint at every phase end and at the chain's end.
-- **Where and when chains run:** the sampler is responsible for this. It prescribes if chains run in the calling thread, in worker processes, or in a compiled loop. The sampler also gives each chain its recorder, and implements the controls: pause, stop, cancel and checkpoint.
-
-So the step decides how a chain moves, the schedule how it is tuned, and the sampler where and when it runs.
-
-`run_chain` has two roles:
-
-- **It is the code shared by step samplers that run in Python:** PyMC's `InlineSampler` and `ProcessSampler`. Potentially, future samplers could be written that change where the chains run, for example using Dask for distributed computation. A future step sampler that compiles the loop, for example in JAX, follows the same rules, with chunk boundaries as its control points (see [Lowering the loop](#lowering-the-loop-to-an-accelerated-language-future)).
-- **It is the reference for a sampler that runs its own loop**, such as nutpie's. That sampler never calls `run_chain`, but it produces the same events in the same order (see [What every run produces](#what-every-run-produces)), through the same `ChainRecorder`s.
-
-### The sampler contract
-
-```python
-SpecT = TypeVar("SpecT", bound=RunSpec)
-CkptT = TypeVar("CkptT", bound=ChainCheckpoint)  # what one chain's checkpoint holds
-
-
-class Sampler(ABC, Generic[SpecT, CkptT]):
-    name: ClassVar[str]                          # its name in the plugin registry and in checkpoints
-    capabilities: ClassVar[SamplerCapabilities]
-    accepts: ClassVar[frozenset[str]]            # the arguments of pymc.sample it uses; the others raise
-    checkpoint_codec: CheckpointCodec[CkptT]     # how its checkpoints are stored; not a ClassVar,
-                                                 # which can't hold a type variable
-
-    def __init__(self, **config): ...            # typed, immutable settings
-
-    # In the calling process, before any chain starts
-    @abstractmethod
-    def setup(self, model: Model, request: SampleRequest) -> SpecT: ...
-
-    def record(self, spec: SpecT) -> Encoded:    # what storage.begin stores for a resume
-        return encode_run_spec(spec)             # the base fields; a sampler that resumes adds its own
-
-    def resume(self, model: Model, checkpoint: Checkpoint[CkptT]) -> SpecT:   # from what storage holds
-        raise UnsupportedControl("resume", sampler=self.name)
-
-    def extend(self, spec: SpecT, phases: Schedule) -> SpecT:   # a resumed, finished run, with phases appended
-        raise UnsupportedControl("extend", sampler=self.name)
-
-    @abstractmethod
-    def start(self, spec: SpecT, storage: Storage, monitor: Monitor) -> RunHandle: ...
-
-    def default_chains(self, cores: int | None) -> int:          # cores=, if the user passed it
-        return max(2, cores or min(4, os.cpu_count() or 1))     # as today: max(2, cores), cores = min(4, CPUs)
-
-
-class StepSampler(Sampler[StepRunSpec, ControlPoint]):   # InlineSampler, ProcessSampler
-    checkpoint_codec = StepCheckpointCodec()     # "pymc/1": arrays and JSON, field by field; no pickle
-
-    def setup(self, model, request) -> StepRunSpec: ...        # shared by every step sampler; see "Body"
-    def record(self, spec) -> Encoded: ...       # adds the step and the starting states
-    def resume(self, model, checkpoint) -> StepRunSpec: ...    # rebuilds the bundle; checks its fingerprint
-    def extend(self, spec, phases) -> StepRunSpec: ...         # checks, resolves and appends the phases
-
-    # Optional hooks
-    def default_step(self, model: Model) -> Step:              # when the user passes no step
-        return assign_steps(model)                             # competence, as today
-
-    def check_step(self, step: Step) -> None:                  # raises for a step it can't run
-        return None
-
-
-@dataclass(frozen=True, kw_only=True)
-class SampleRequest:                             # pymc.sample's arguments after translation; nothing resolved
-    draws: int
-    tune: int | None
-    chains: int | None                           # chains=, else sampler.default_chains(cores); set before setup
-    cores: int | None                            # chooses the default sampler, then goes to the sampler
-    random_seed: RandomState
-    step: Step | None
-    initvals: StartDict | Sequence[StartDict | None] | None
-    init: InitStrategy | None                    # one stage, or a pipeline of them
-    schedule: Schedule | None
-    model_transform: Callable[[Model], Model] | None
-    compile_kwargs: dict                         # backend= already folded in
-    sampler: Sampler | str | None
-    storage: Storage | None
-    monitor: Monitor | Sequence[Monitor] | None
-    progressbar: bool | ProgressBarOptions
-    given: frozenset[str]                        # the arguments the user passed
-
-
-@dataclass(frozen=True)
-class SamplerCapabilities:
-    controls: frozenset[Literal["pause", "resume", "stop", "cancel", "checkpoint"]]
-    progress: Literal["per_draw", "per_chunk", "end_only"]
-    streaming_output: bool        # draws arrive during the run, or only at the end
-    live_stats: bool              # the draws' stats reach the monitor during the run
-
-
-@dataclass(frozen=True, kw_only=True)
-class ChainCheckpoint:                           # every sampler's checkpoint extends it; PyMC reads only these
-    progress: PhaseProgress                      # where the chain is in the schedule
-    boundary: Literal["phase_end", "end"] | None = None   # set at a phase end and at the chain's end
-
-
-@dataclass(frozen=True, kw_only=True)
-class OpaqueCheckpoint(ChainCheckpoint):         # for a library with its own binary format
-    data: bytes                                  # PyMC stores it as one uint8 array and never reads it
-
-
-class CheckpointCodec(Protocol[CkptT]):
-    format: str                                  # family and version, e.g. "pymc/1", "nutpie/1"
-    def encode(self, payload: CkptT) -> Encoded: ...
-    def decode(self, encoded: Encoded, format: str) -> CkptT: ...   # raises for a version it can't read
-```
-
-- **Every checkpoint extends `ChainCheckpoint`.** So whatever else a sampler saves, PyMC knows where each chain was, for every sampler and without its codec:
-  - The recorder builds the stored header from these fields, and checks them against the draws it has received.
-  - `start_sampling` reads them on resume, for example to tell the monitor where each chain starts (`RunInfo.start`).
-- **A step sampler's checkpoint is its `ControlPoint`** (see [The canonical loop](#the-canonical-loop)), which adds the step state and the adapter states.
-- **PyMC ships three codecs:**
-  - `StepCheckpointCodec`, for its step samplers;
-  - `StructuredCodec(cls, format)`, for a library's own `ChainCheckpoint` subclass, recorded field by field like a step state;
-  - `OpaqueCodec(format)`, for an `OpaqueCheckpoint`. Its base fields go into JSON, and its bytes into one `uint8` array.
-
-  A library can also write its own codec. `Encoded`, arrays plus JSON, is what storage writes (see [Serialization, checkpoints and resume](#serialization-checkpoints-and-resume)).
-
-- **`setup`, `start` and `checkpoint_codec` are required.** `record`, `resume`, `extend`, `default_chains` and `StepSampler`'s hooks are optional. A sampler without `resume` produces runs that can be restarted but not resumed, and a sampler without `extend` produces runs that can't be extended (see [Extending a finished run](#extending-a-finished-run)).
-  - An optional operation that a sampler, a run handle or a storage doesn't support raises `UnsupportedControl`, from `pymc.exceptions`. It is a `NotImplementedError` that names the operation and who doesn't support it, such as `'resume' is not supported by 'nutpie'`.
-- **There is no separate contract for samplers that run their own loop.** `Sampler` is that contract, and PyMC's samplers are its first subclass, `StepSampler`. So `start_sampling` never needs to know what a step is: it calls `setup`, then `start` (see [Body](#body)).
-- **`setup` does everything slow, and validates first.** It compiles, initializes and builds the starting states, so `start` can return at once. Whatever can be checked without compiling is checked first: `StepSampler.setup` checks the schedule before it compiles anything, so a mistake raises in a second instead of after minutes of compilation or ADVI.
-- **Every `setup` calls `prepare`, PyMC's included.** It is the shared middle: the bundle cache with `model_transform` and the backend, the space check, initialization and the seeds. So these settings mean the same thing with every sampler. The conformance kit checks that a sampler honours the ones it accepts (see [Conformance kit](#conformance-kit)).
-- **`accepts` lists the arguments of `pymc.sample` that the sampler uses.** `start_sampling` raises for any other argument the user passed, before `setup`, so nothing is silently ignored. `model`, `sampler`, `storage`, `monitor` and `progressbar` are `start_sampling`'s own, so every sampler accepts them.
-  - PyMC's step samplers accept every argument. `InlineSampler` runs one chain at a time, so it raises for `cores > 1` when more than one chain runs. `pm.sample(chains=1, cores=4)` still works, as it does today.
-  - nutpie's and blackjax's samplers leave out `step` and `schedule`, because they run their own warmup.
-  - `SMCSampler` leaves out `tune`, `step`, `schedule` and `initvals` (see [SMC](#smc)).
-- **`StepSampler`'s hooks.**
-  - `default_step` is the step used when the user passes none: `assign_steps` for PyMC's samplers. A future step sampler that loops in JAX could return its own NUTS.
-  - `check_step` rejects a step the sampler can't run, such as a step that such a JAX sampler can't compile.
-- **The type parameters tie a sampler's methods together.**
-  - A type checker sees that `NutpieSampler.start` receives the `NutpieRunSpec` that its `setup` returned.
-  - It also sees that a sampler's `resume` reads the same checkpoint type its loop saves. That matters most here, because a checkpoint goes into storage and comes back on resume, possibly in another process days later. Without the check, a mismatch would only show up then.
-  - Both are invariant, because each is both returned and taken, so `start_sampling` holds a `Sampler[Any, Any]`. The generics help sampler authors, not callers.
-- **The checkpoint's type is the sampler's choice, and its codec is how it crosses into storage.**
-  - A step sampler's checkpoint is the chain's `ControlPoint`, recorded field by field, so PyMC can read and check its own checkpoints, and nothing is pickled.
-  - A library can keep its state as opaque bytes in its own format, for example produced by nutpie's Rust code, in an `OpaqueCheckpoint`. PyMC never reads the bytes, and users who choose that library trust its authors with them.
-  - Storage isn't generic. It only ever sees a header (chain, draw, boundary, format) and the `Encoded` payload (see [Storage](#storage)).
-  - On resume, `start_sampling` compares the recorded format with the sampler's codec before decoding. So another sampler's checkpoint fails with a clear error, not a decoding crash.
-  - PyMC still checks every checkpoint's base fields, because storage depends on them: the position must be that of the last iteration the chain's recorder received. A bad payload can only break its own sampler's resume, never the stored draws.
-- **`start` returns at once**, with a `RunHandle` (see [The run handle](#the-run-handle)). A blocking `pymc.sample` waits on it.
-- **The capabilities tell the monitor, the storage and the user what the sampler allows.** For example, a progress bar learns whether progress comes per draw or per chunk, and the run handle raises for a control the sampler doesn't have.
-- **`setup` isn't a template method.** It could be a fixed sequence of hooks, first choosing, then `prepare`, then building the spec, which would guarantee that `prepare` runs. But that would need a third type parameter, for what a sampler chooses before compiling, such as a step sampler's step and schedule. Checking the result in the conformance kit is simpler.
-
-### What every run produces
-
-Every sampler, internal or external, produces the same events. The conformance kit's `check_sampler` checks a sampler against this list (see [Conformance kit](#conformance-kit)).
-
-For the run:
-
-1. **Start.** `start_sampling` calls `storage.begin(spec, run)` after `setup` and before `start`, or `storage.resume()` before `Sampler.resume`. The sampler calls `monitor.on_start(info)` before any draw.
-2. **Each chain's events**, listed below.
-3. **Finish**, once every chain has finished or stopped: `storage.finalize(report)`, then `monitor.on_finish(report)`. Nothing reaches storage or the monitor after it.
-
-For each chain, in this order:
-
-1. **One draw per iteration**, labeled with its phase and whether it is warmup. Draws reach storage in iteration order, in batches (`ChainWriter.write`; see [The common output format](#the-common-output-format)). A phase with `record=False` stores none.
-2. **Progress and warnings:** progress events at most every `monitor.progress_interval` seconds (`monitor.on_progress`), and a warning for each stat declared with `warning=True` that fires (`monitor.on_warning`). See [Monitors](#monitors).
-3. **A phase end**, after the phase's last draw and before the next phase's first. The open batch is written, and a checkpoint saves the values the phase's adapters ended with, the position in the schedule and the state (`monitor.on_phase_end`).
-4. **The chain's end**, after its last phase end: a last checkpoint saves the chain's final state, which for a step sampler is the one `step.finalize` gives.
-
-- **Each chain's events come from its `ChainRecorder`**, whichever sampler feeds it (see [The canonical loop](#the-canonical-loop)). So a sampler only produces the run's events itself.
-- **Order.** Each chain's events come in the order above. Chains have no order relative to one another.
-- **Checkpoints** are saved per chain, only at control points (`ChainWriter.save_checkpoint`): at every phase end and at the chain's end, and whenever the sampler takes one. When one is saved, storage already holds every draw of the chain up to it. Resuming first drops the draws stored after it (`storage.resume`).
-- **What depends on the capabilities:**
-  - `progress`: progress events come per draw, per chunk, or only at the end.
-  - `live_stats=False`: progress events carry no step stats.
-  - `streaming_output=False`: each chain's draws arrive only when the sampler finishes, still in order. A crash during the run loses them.
-  - `controls`: a sampler that can't checkpoint produces runs that can be restarted but not resumed. At its phase ends and its end it only writes the open batch, so storage doesn't get the tuned values.
+PyMC's MCMC sampler, `StepSampler`, runs every chain through the canonical loop, `run_chain`. Its runner decides where: `InlineRunner` in the calling thread, `ProcessRunner` in worker processes. `SMCSampler` runs its own loop, `run_smc_chain`, on the same runners (see [SMC](#smc)).
 
 ### The canonical loop
 
@@ -2416,7 +3095,7 @@ class ChainRecorder(Generic[CkptT]):             # one per chain, or per shard o
         chains: tuple[int, ...],                 # the chains it serves: one, or a shard's members in member order
         spec: RunSpec,                           # bundle: postprocesses each closed batch; stats: what to
                                                  # summarize and what warns; schedule: the phases
-        codec: CheckpointCodec[CkptT],           # the sampler's checkpoint_codec
+        codec: CheckpointCodec[CkptT] | None,    # the sampler's checkpoint_codec; None: checkpoint() raises
         writers: Mapping[int, ChainWriter],      # one per chain it serves: the chain's, or one that forwards
                                                  # to the controller
         monitor: Monitor,                        # the run's, or one that forwards to the controller
@@ -2452,9 +3131,9 @@ class ChainRecorder(Generic[CkptT]):             # one per chain, or per shard o
 
 | Where the chain's draws arrive | `writers` | `monitor` |
 |---|---|---|
-| `InlineSampler` | `storage.chain_writer(chain)` for each chain it serves | the run's monitor |
-| A `ProcessSampler` worker, storage with `worker_writes` | `storage.chain_writer(chain)`, pickled to the worker | a stand-in that sends each event through the worker's pipe; the controller calls the run's monitor |
-| A `ProcessSampler` worker, otherwise | a stand-in that sends each batch and checkpoint through the pipe; the controller calls `storage.chain_writer(chain)` | the same |
+| `InlineRunner` | `storage.chain_writer(chain)` for each chain it serves | the run's monitor |
+| A `ProcessRunner` worker, storage with `worker_writes` | `storage.chain_writer(chain)`, pickled to the worker | a stand-in that sends each event through the worker's pipe; the controller calls the run's monitor |
+| A `ProcessRunner` worker, otherwise | a stand-in that sends each batch and checkpoint through the pipe; the controller calls `storage.chain_writer(chain)` | the same |
 | A library's own loop, through the sampler in the calling process | `storage.chain_writer(chain)` | the run's monitor |
 
 - **It builds the chain's events, where the draws arrive:** a `ProgressEvent` for progress and for each phase end, and a `SamplingWarning` for each warning (see [Monitors](#monitors)).
@@ -2605,29 +3284,35 @@ So the `Checkpoint` that `Sampler.resume` receives, decoded from what `storage.r
 
 This design doesn't prevent a future sampler that **lowers the loop to JAX or numba**. There, the loop will have no generator. Its control points are chunk boundaries, every K iterations, and the same rules apply (see [Lowering the loop](#lowering-the-loop-to-an-accelerated-language-future)).
 
-### PyMC's samplers in v1
+### PyMC's samplers and runners in v1
 
-| Sampler | Used for | How it drives the loop |
+| Sampler | Used for | Its loop |
 |---|---|---|
-| `InlineSampler` | one core or one chain, debugging, Pyodide | In the calling thread: one `run_chain` generator per chain, advanced round-robin. It never runs by itself: whoever waits for the result drives it (see below). Its `ChainRecorder`s call each chain's `ChainWriter` and the monitor directly. |
-| `ProcessSampler` | the default when `cores > 1` and `chains > 1` | One worker process per running chain, or per shard of a group, up to `cores` at a time; further chains wait their turn. Each worker drives its chain's generator. |
-| `SMCSampler` | SMC, and `sample_smc` | Its own loop of stages, `run_smc_chain`, one per chain, inline or on `ProcessSampler`'s worker processes (see [SMC](#smc)). |
+| `StepSampler` | MCMC with PyMC's steps; the default | The canonical loop, `run_chain`: one generator per chain, or per shard of a group. |
+| `SMCSampler` | SMC, and `sample_smc` | Its own loop of stages, `run_smc_chain`, one generator per chain (see [SMC](#smc)). |
 
-Without `sampler=`, PyMC chooses between `InlineSampler` and `ProcessSampler` as it does today (`pymc/sampling/mcmc.py:904-907`, `1138` and `1220`):
+| Runner | Used for | How it drives the generators |
+|---|---|---|
+| `InlineRunner` | one core or one chain, debugging, Pyodide | In the calling thread, advanced round-robin. It never runs by itself: whoever waits for the result drives it (see below). Its `ChainRecorder`s call each chain's `ChainWriter` and the monitor directly. |
+| `ProcessRunner` | the default when `cores > 1` and `chains > 1` | One worker process per running chain, or per shard of a group, up to `cores` at a time; further chains wait their turn. Each worker drives its chain's generator. |
+
+**A runner knows nothing about steps or SMC.** It drives generators that yield at control points, and owns the run's status, its controls, cancellation, finalization and done callbacks. So both samplers share both runners, and `pymc/smc/parallel.py` goes away (see [SMC](#smc)). Runners are PyMC's own in v1, not an extension contract.
+
+When a sampler has no runner, `for_run` chooses one as PyMC chooses today (`pymc/sampling/mcmc.py:904-907`, `1138` and `1220`):
 
 ```python
-def default_step_sampler(cores: int | None, chains: int | None) -> StepSampler:
+def default_runner(cores: int | None, chains: int | None) -> Runner:
     cores = cores or min(4, os.cpu_count() or 1)
     chains = chains or max(2, cores)
-    return ProcessSampler() if cores > 1 and chains > 1 else InlineSampler()
+    return ProcessRunner() if cores > 1 and chains > 1 else InlineRunner()
 ```
 
-- **The chosen `ProcessSampler` reads `cores` from the request in `setup`**, so the two can't disagree. It starts at most `min(cores, chains)` workers, as today.
-- **`cores` is a limit, so a single chain honours any value.** `pm.sample(chains=1, cores=4)` runs inline, as it does today. `InlineSampler` raises for `cores > 1` only when more than one chain runs.
-- **`ProcessSampler.default_chains` also counts its own setting**: `max(2, cores or self.cores or min(4, CPUs))`. So `sampler=ProcessSampler(cores=6)` runs six chains, as `cores=6` does.
-- **A step can choose differently** by overriding `default_sampler(cores, chains)`. Every step in v1 uses this choice.
+- **The chosen `ProcessRunner` reads `cores` from the request**, so the two can't disagree. It starts at most `min(cores, chains)` workers, as today.
+- **`cores` is a limit, so a single chain honours any value.** `pm.sample(chains=1, cores=4)` runs inline, as it does today. `InlineRunner` raises for `cores > 1` only when more than one chain runs.
+- **A runner's own `cores` counts for the default number of chains**: `max(2, cores or runner.cores or min(4, CPUs))`. So `sampler=StepSampler(runner=ProcessRunner(cores=6))` runs six chains, as `cores=6` does.
+- **The runner isn't part of the algorithm**, so it isn't recorded with the run. A run started inline can be resumed or extended in worker processes, and the other way around: the draws are the same, because each chain's RNG is in its state.
 
-How `InlineSampler` runs:
+How `InlineRunner` runs:
 
 - **It never starts a run by itself.** It has no thread or process to run in. So `start` only prepares the chains and returns the handle, with the status `"pending"`, and the run advances only while something drives it:
   - **`result()` drives it synchronously**, in the calling thread, until the run is done. So `pymc.sample`, which is `start_sampling(...).result()`, runs inline as it does today.
@@ -2643,7 +3328,7 @@ How `InlineSampler` runs:
   - Without the handler, the `KeyboardInterrupt` would be raised inside a chain's transition and end that chain's generator, so the chain couldn't reach a control point to save its checkpoint.
 - **`SMCSampler` follows the same rules** when it runs its chains inline.
 
-How `ProcessSampler` works:
+How `ProcessRunner` works:
 
 - **Workers run freely**, with no handshake for each draw. Each worker:
   - drives its chain's `run_chain`, and checks its control inbox at every control point without blocking;
@@ -2660,101 +3345,6 @@ How `ProcessSampler` works:
 
   No asyncio event loop is needed internally, so execution behaves identically in scripts, IPython and Jupyter, which already runs its own loop.
 - **Orphan detection:** a worker exits when its pipe to the parent reaches EOF. This covers a parent that was killed; daemon processes only clean up when the parent exits normally.
-
-### The run handle
-
-`Sampler.start` returns a `RunHandle` at once. A sampler with worker processes, threads or a device of its own runs in the background from then on. One that runs its chains in the calling thread, such as `InlineSampler`, runs while `result()` or `wait_async()` drives it (see [How `InlineSampler` runs](#pymcs-samplers-in-v1)). The handle is the user's view of the run: its status, its progress, the controls, and its result. `pymc.sample` is `start_sampling(...).result()`, so most users never see the handle.
-
-```python
-RunStatus = Literal["pending", "running", "paused", "stopping",
-                    "finished", "stopped", "cancelled", "failed"]
-
-
-class RunHandle(ABC):                    # each sampler, or PyMC's helper for external runs, subclasses it
-    @property
-    @abstractmethod
-    def status(self) -> RunStatus: ...
-    @property
-    @abstractmethod
-    def capabilities(self) -> SamplerCapabilities: ...
-
-    # Controls; by default each raises UnsupportedControl. A handle overrides those its
-    # sampler's capabilities.controls lists
-    def pause(self) -> None: ...
-    def resume(self) -> None: ...
-    def stop(self) -> None: ...          # checkpoints every chain, then ends the run: resumable
-    def cancel(self) -> None: ...        # ends the run at once; a resume starts from the last checkpoint
-    def checkpoint(self, timeout: float | None = None) -> None: ...   # returns once every chain saved one
-
-    # Watching the run
-    def progress(self) -> Mapping[int, ProgressEvent]: ...   # each chain's latest
-    def add_done_callback(self, fn: Callable[["RunHandle"], None]) -> None: ...
-
-    # The result
-    def result(self, timeout: float | None = None) -> DataTree: ...   # waits until the run is done
-    async def wait_async(self) -> DataTree: ...                         # the same, for asyncio code
-
-    # Scoping the run to a with block
-    def __enter__(self) -> Self: ...
-    def __exit__(self, *exc) -> None: ...   # ends a run still going and waits for it; never raises over exc
-```
-
-**The status.**
-
-- `"pending"`: `start` has returned, and the chains haven't started yet, for example while worker processes start, or, for an inline run, until `result()` or `wait_async()` drives it.
-- `"running"` and `"paused"`, back and forth through `pause` and `resume`.
-- `"stopping"`: `stop` was called, and the chains are saving their checkpoints.
-- **The final statuses**, the same as the run report's: `"finished"` when every chain has ended its schedule, `"stopped"`, `"cancelled"`, and `"failed"` when a chain, the sampler or the storage raised.
-
-**A run is done once its status is final.** By then everything has been released: the worker processes have exited, storage is finalized and its lock released, and the monitor has received `on_finish`. Nothing needs closing afterwards. The handle stays usable for reading the status, the progress and the result.
-
-**The controls** act at each chain's next control point (see [Driving the loop](#driving-the-loop)).
-
-- `pause`, `resume`, `stop` and `cancel` return at once, and the status shows when they have taken effect. `result` waits for a stopped or cancelled run to end.
-- `checkpoint` returns once every chain has saved its checkpoint, so the caller knows what a resume would recover. It raises `TimeoutError` after `timeout` seconds, and the checkpoints are still saved.
-- On a run that is done, the controls do nothing.
-
-**`progress()`** returns each chain's latest `ProgressEvent`, the event monitors receive (see [Monitors](#monitors)): the chain's phase, its iterations in the phase, the time spent in it, and its monitored stats. The sampler keeps these up to date in the calling process, so the call is cheap and doesn't wait for the chains. It is for code that polls instead of registering a monitor, such as a dashboard or a notebook cell. A chain that hasn't started yet is missing from it.
-
-**`add_done_callback(fn)`** calls `fn(handle)` once the run is done: after `storage.finalize` and `monitor.on_finish`, so `fn` can call `handle.result()` without waiting.
-
-- `fn` runs in the thread that ended the run, such as `ProcessSampler`'s controller thread, so it should return quickly.
-- On a run that is already done, `fn` is called at once, in the caller's thread, as with `concurrent.futures.Future.add_done_callback`.
-- An exception raised by `fn` is logged and ignored.
-
-**`result(timeout=None)`** waits until the run is done and returns the storage's `result()`.
-
-- After `"finished"`, `"stopped"` or `"cancelled"`, it returns the `DataTree` with every draw stored. A stopped run can be resumed from it (see [Blocking, non-blocking and resuming](#blocking-non-blocking-and-resuming)).
-- After `"failed"`, it re-raises the error, with the traceback from the worker. The draws stored before the failure stay in storage, and `storage.result()` returns them.
-- After `timeout` seconds, it raises `TimeoutError`, and the run goes on.
-- **Ctrl+C while it waits calls `stop()`, and a second Ctrl+C calls `cancel()`.** Because `pymc.sample` is `start_sampling(...).result()`, this is how a blocking `pymc.sample` handles Ctrl+C.
-
-**`wait_async()`** is `result()` for asyncio code. `idata = await handle.wait_async()` waits without blocking the event loop, so a Jupyter cell, a web server or a GUI stays responsive during the run.
-
-- The handle holds a `concurrent.futures.Future` that is completed when the run is done. `wait_async` wraps it with `asyncio.wrap_future`, so it can be awaited from any running event loop, Jupyter's included. For an inline run, it awaits the task that drives the run instead (see [How `InlineSampler` runs](#pymcs-samplers-in-v1)).
-- Cancelling the task that awaits doesn't end the run. `stop` and `cancel` do.
-- `sample_async(...)` is `await start_sampling(...).wait_async()`.
-
-**A `with` block bounds the run.** Leaving the block stops a run that is still going, and waits until it has stopped:
-
-```python
-with pm.start_sampling(draws=2000, storage=ZarrStorage("run.zarr")) as handle:
-    show_dashboard(handle)       # if this raises, the run is stopped and checkpointed
-    idata = handle.result()
-```
-
-Without it, an exception raised between `start_sampling` and `result` would leave worker processes sampling in the background until the interpreter exits. The block stops the run rather than cancelling it, so the draws are kept and the run can be resumed. Leaving the block after the run is done does nothing.
-
-- **`stop()` and `cancel()` return at once, so `__exit__` waits** until the status is final. When the block exits, the workers have exited and storage is finalized, as after `result()`.
-- **A run that can't be stopped is cancelled**, when its sampler supports `cancel` but not `stop`, such as nutpie, which keeps no checkpoints. A run that supports neither is left to finish: `__exit__` warns, and returns without waiting.
-- **`__exit__` never hides an exception from the block.** It returns `None`, so the exception propagates. An error while ending the run is logged, and raised only when the block itself raised nothing.
-
-**Threads and Pyodide.**
-
-- The handle is synchronous and thread-safe: any thread can call it.
-- **Pyodide** has neither threads nor processes, so its runs are inline.
-  - `pymc.sample` still works: `result()` drives the run to the end, without yielding to the browser.
-  - `sample_async` drives it as an asyncio task on the browser's event loop, which yields between chunks. So the page or the notebook keeps running, and the controls stay reachable.
 
 ## Cross-chain communication
 
@@ -2910,7 +3500,7 @@ As a sampler, all four are `SMCSampler`'s own business, and everything else is s
 | A chain | one SMC run, with `draws` particles | the same |
 | One iteration | one stage | the same, in a phase that stores no draws |
 | The end | `while beta < 1` | the same, bounded by `max_stages` |
-| Parallelism | its own worker processes, one per run | `ProcessSampler`'s worker pool, one worker per run |
+| Parallelism | its own worker processes, one per run | `ProcessRunner`'s worker pool, one worker per run |
 | Progress | its own bar, showing beta | the common monitor events, with beta as a monitored stat |
 | Stopping and resuming | neither | at every stage: the checkpoint holds the population |
 | The posterior | the final population | the same, as the chain's draws |
@@ -2954,7 +3544,7 @@ class SMCKernel(ABC):                           # replaces SMC_KERNEL; IMH and M
 class SMCSampler(Sampler[SMCRunSpec, SMCCheckpoint]):
     name = "smc"
     capabilities = SamplerCapabilities(
-        controls=frozenset({"pause", "resume", "stop", "cancel", "checkpoint"}),
+        controls=frozenset({"pause", "resume", "stop", "cancel", "checkpoint"}),   # its runner's, in fact
         progress="per_chunk",                   # at most one event per stage
         streaming_output=True,                  # each chain's draws when the chain ends
         live_stats=True,
@@ -2965,12 +3555,11 @@ class SMCSampler(Sampler[SMCRunSpec, SMCCheckpoint]):
             "chains",
             "cores",
             "random_seed",
-            "init",                             # PriorDraw() only
             "model_transform",
             "backend",
             "compile_kwargs",
         }
-    )    # no tune, step, schedule or initvals
+    )    # no tune
     checkpoint_codec = StructuredCodec(SMCCheckpoint, format="pymc-smc/1")
 
     def __init__(
@@ -2979,8 +3568,8 @@ class SMCSampler(Sampler[SMCRunSpec, SMCCheckpoint]):
         *,
         threshold: float = 0.5,                 # the ESS fraction each stage keeps, which sets the next beta
         max_stages: int = ...,                  # the bound of the stages phase
-        cores: int | None = None,
         start: Sequence[Mapping[str, np.ndarray]] | None = None,   # sample_smc's start=: each chain's particles
+        runner: Runner | None = None,           # None → for_run chooses one from cores and chains
     ): ...
 
     def setup(self, model, request) -> SMCRunSpec: ...
@@ -2989,7 +3578,7 @@ class SMCSampler(Sampler[SMCRunSpec, SMCCheckpoint]):
     def start(self, spec, storage, monitor) -> RunHandle: ...   # one run_smc_chain per chain
 
     def default_chains(self, cores):            # sample_smc's default: cores is every CPU
-        return max(2, cores or self.cores or os.cpu_count() or 1)
+        return max(2, cores or runner_cores(self.runner) or os.cpu_count() or 1)
 
 
 def run_smc_chain(kernel, bundle, schedule, threshold, recorder, start: SMCCheckpoint
@@ -3029,7 +3618,7 @@ def run_smc_chain(kernel, bundle, schedule, threshold, recorder, start: SMCCheck
   - So every run still produces one draw per iteration (see [What every run produces](#what-every-run-produces)): the stages store none, and the sample phase has one iteration per particle.
   - Storage allocates `draws` per chain, as for any run.
   - A chain that reaches `max_stages` before β = 1 ends unfinished, and the run report warns (see [Termination](#termination)).
-- **Initialization goes through `prepare`**, with `per_chain=draws`, so each chain gets its own population from `PriorDraw()`, the default. Any other pipeline raises at setup, because tempering assumes the particles come from the prior (see [The root](#the-root-todays-initial-point)). `start=` takes populations from the user instead, as `sample_smc` does today.
+- **Initialization goes through `prepare`**, with `per_chain=draws`, so each chain gets its own population from `PriorDraw()`. `SMCSampler` has no `init` setting, because tempering assumes the particles come from the prior (see [The root](#the-root-todays-initial-point)). `start=` takes populations from the user instead, as `sample_smc` does today.
 - **The final population becomes the chain's draws**, as today. Their stats are empty, since SMC's stats belong to its stages.
 - **The per-stage stats are kept in the checkpoint**, such as beta and the acceptance rate, one value per stage, next to the state's log marginal likelihood.
   - So they are as durable as the population, and a resume restores them with it, bitwise. A chain's stages never need to be stored as draws.
@@ -3039,307 +3628,12 @@ def run_smc_chain(kernel, bundle, schedule, threshold, recorder, start: SMCCheck
 - **Until then, the population is kept in the checkpoint**, as part of the chain's state, with everything else the sampler needs to go on, such as beta and the RNG. A resume only reads the checkpoint, so it is bitwise, and it never depends on the stored draws.
 - **This writes the population again at every checkpoint.** Storage keeps only the latest checkpoint, so the cost is the write, not what is stored. Keeping the population in the stored draws instead wouldn't write less, since every checkpoint closes the open batch first. It would also need the unconstrained positions, which postprocessing drops, and it would need the population and the checkpoint written together, so that a crash between the two writes can't leave them out of step.
 - **A finished run can't be extended.** Its draws are its last population, so more draws would mean another run. `SMCSampler` doesn't implement `extend`.
-- **Its chains run inline, or in worker processes when `cores > 1` and `chains > 1`**, by the rule of `default_step_sampler` (see [PyMC's samplers in v1](#pymcs-samplers-in-v1)). The worker processes and the controller are `ProcessSampler`'s, factored out so they drive any per-chain generator that yields checkpoints: `run_chain` for steps, `run_smc_chain` for SMC. So `pymc/smc/parallel.py` goes away. Its `default_chains` keeps `sample_smc`'s defaults.
+- **Its chains run on PyMC's runners**, as `StepSampler`'s do: inline, or in worker processes when `cores > 1` and `chains > 1`, by the rule of `default_runner`, unless it is given a runner (see [PyMC's samplers and runners in v1](#pymcs-samplers-and-runners-in-v1)). A runner drives any per-chain generator that yields checkpoints: `run_chain` for steps, `run_smc_chain` for SMC. So `pymc/smc/parallel.py` goes away. Its `default_chains` keeps `sample_smc`'s defaults.
 - **`SMCKernel` replaces `SMC_KERNEL`.** Its methods are pure functions of `SMCState`, so every stage can be checkpointed. Reweighting and resampling stay shared, as they are in `SMC_KERNEL`'s base class today. A user's own `SMC_KERNEL` subclass runs through `LegacySMCKernel`, which records it with pickle, as `LegacyStep` does, so resuming such a run needs the storage's opt-in (see [Serialization, checkpoints and resume](#serialization-checkpoints-and-resume)).
 - **`sample_smc` becomes a thin wrapper:** `pm.sample(draws, sampler=SMCSampler(kernel(...), start=start), chains=chains, cores=cores, ...)`, with today's arguments and defaults. It also lays out the per-stage stats in `sample_stats`, as above.
 - **Left for later:**
   - splitting one run's particles across workers, which would need collectives over the particles, as a population step's members have;
   - a mutation kernel built from a PyMC `Step`.
-
-## Plugins: external steps and samplers
-
-### What an external library provides
-
-An external library implements the same contracts as PyMC does: `Step` for one transition, and `Sampler` for a whole run.
-
-| | Implements | Holds | Runs in | Examples |
-|---|---|---|---|---|
-| **Step** | `Step`, plus its `State` and `Bundle` | the algorithm's settings | any step sampler: PyMC's, or the library's own | pymc-bart's tree sampler (M8); later, blackjax's kernels |
-| **Sampler** | `Sampler`, with its own `RunSpec` and checkpoint format if it runs its own loop | the loop's settings: workers, threads, devices; also the algorithm's, if it runs its own loop | the library's own runtime | `NutpieSampler`, `BlackjaxSampler`, numpyro's `MCMC` |
-
-- **nutpie runs its whole loop in Rust, so it provides only a `Sampler`.**
-  - There is no transition to wrap, so a `Step` would only carry settings. `NutpieSampler` takes nutpie's settings itself and runs its own warmup. Its `NutpieRunSpec` holds nutpie's compiled model.
-  - It still compiles and initializes through `prepare`, and writes through `ChainRecorder`s. So `initvals`, `model_transform`, `random_seed`, storage and monitors work as they do with PyMC's samplers.
-  - If nutpie later exposes a single transition to Python, it can add a `Step` that PyMC's samplers run, next to its sampler.
-- **numpyro's and blackjax's samplers already work this way today.** PyMC compiles the JAX log density for them, computes the starting points and postprocesses the draws (`_sample_numpyro_nuts` and `_sample_blackjax_nuts` in `pymc/sampling/jax.py`). Their adapters move that code out of PyMC, with `prepare` and `ChainRecorder` in place of `_get_batched_jittered_initial_points` and `_postprocess_samples`.
-  - `BlackjaxSampler` runs blackjax's window adaptation and then a scan of NUTS draws, both in JAX, as `nuts_sampler="blackjax"` does today (`_blackjax_inference_loop`). So, like nutpie's, it leaves out `step` and `schedule`.
-- **blackjax's kernels could later run as `Step`s.** They are already pure `(state, key) -> state` functions, so each could wrap as a `Step` that composes with PyMC's steps in a compound. A step sampler that runs steps in a compiled JAX loop (`lax.scan` over draws, `vmap` over chains) would reuse `StepSampler.setup`. Both are left for the future, with [Lowering the loop](#lowering-the-loop-to-an-accelerated-language-future).
-- **Settings follow the library.** Each step and sampler takes typed constructor arguments, named as its library names them. Only the settings that every step and sampler shares (`draws`, `chains`, `random_seed`, …) have one PyMC name. This is the pattern of the inference-configuration sketch credited under [Initialization](#initialization). A setting the configuration can't use raises.
-- **There is one entry point, `pymc.sample`.** A library provides steps and samplers, not a configured object with its own `sample` method, so the same user code works with every library.
-
-Here is an illustrative sketch. The library calls, settings, stats and capability values are placeholders, not nutpie's actual API.
-
-```python
-@dataclass(frozen=True, kw_only=True)
-class NutpieRunSpec(RunSpec):
-    compiled: nutpie.CompiledModel           # used in the calling process only; not recorded
-    settings: NutpieSettings
-
-
-class NutpieSampler(Sampler[NutpieRunSpec, OpaqueCheckpoint]):
-    name = "nutpie"
-    capabilities = SamplerCapabilities(
-        controls=frozenset({"pause", "resume", "cancel"}), progress="per_chunk",
-        streaming_output=True, live_stats=True)
-    accepts = frozenset(
-        {
-            "draws",
-            "tune",
-            "chains",
-            "cores",
-            "random_seed",
-            "initvals",
-            "init",
-            "model_transform",
-            "backend",
-            "compile_kwargs",
-        }
-    )    # no step, no schedule
-    checkpoint_codec = OpaqueCodec(format="nutpie/1")    # nutpie's own bytes, read only by nutpie
-    stats = {
-        "diverging": Stat(np.bool_, arviz_name="diverging", monitor="sum", warning=True),
-        "step_size": Stat(np.float64, arviz_name="step_size", monitor="last"),
-        ...
-    }
-
-    # nutpie's settings, named as nutpie names them: the algorithm's and the loop's
-    def __init__(self, *, target_accept=0.8, low_rank_mass_matrix=False, ...): ...
-
-    def setup(self, model, request):
-        reject_backend(request, allowed=("numba", "jax"))
-        init = with_root(request.init or SupportPoint(), initvals=request.initvals)   # one start, which nutpie jitters
-        p = prepare(
-            model,
-            request,
-            Bundle=ModelBundle,
-            init=init,
-            requirements=Requirements(space="unconstrained", gradient=True, values="continuous"),
-        )
-        positions = p.init_result.positions
-        if (positions == positions[0]).all():                 # every chain starts from the same point
-            start = dict(initial_point=positions[0])          # nutpie jitters it for each chain, as today
-        else:                                                 # e.g. per-chain initvals, a jittered root, Pathfinder
-            start = dict(init_point_fn=lambda model, rng, chain_id: positions[chain_id])   # no jitter on top
-        compiled = nutpie.compile_pymc_model(p.bundle.model, **start, ...)
-        return NutpieRunSpec(
-            description="nutpie NUTS",
-            bundle=p.bundle,
-            init_result=p.init_result,
-            schedule=warmup_then_sample(tune=request.tune, draws=request.draws),   # two phases, no adapters
-            stats=self.stats,
-            seeds=p.seeds,
-            compiled=compiled,
-            settings=self.settings_for(request),
-        )
-
-    def start(self, spec, storage, monitor):
-        tune, draws = phase_lengths(spec.schedule)
-        run = nutpie.sample(
-            spec.compiled,
-            tune=tune,
-            draws=draws,
-            chains=spec.chains,
-            seed=spec.seeds[0],
-            blocking=False,
-            **spec.settings
-        )
-        recorders = {
-            ch: ChainRecorder(
-                ch,
-                spec,
-                self.checkpoint_codec,
-                storage.chain_writer(ch),
-                monitor,
-                storage.draws_per_batch
-            ) for ch in range(spec.chains)
-        }
-        return ExternalRunHandle(
-            run, spec, recorders, translate=to_raw_draws, storage=storage, monitor=monitor
-        )
-```
-
-- **Each chain starts where initialization put it.** nutpie takes either one starting point, which it jitters for each chain with its own seeds, as with today's `initial_points` (`pymc/sampling/mcmc.py:443`), or an `init_point_fn(model, rng, chain_id)` callable that gives each chain its start.
-  - When every chain starts from the same point, as with the default `SupportPoint()` and one `initvals` dict, `NutpieSampler` passes that point, and nutpie jitters it as today.
-  - Otherwise, it wraps the chains' positions in an `init_point_fn` that returns chain `chain_id`'s position. nutpie adds no jitter on top, so each chain starts exactly where initialization put it.
-  - So per-chain `initvals`, a jittered root and stages such as Pathfinder work with nutpie. Today, per-chain `initvals` raise with nutpie.
-- **`ExternalRunHandle` is a helper, not a contract.**
-  - PyMC provides it for a library run that can be polled. It sends `on_start`, feeds each chain's recorder with the run's new draws, and maps the handle's controls to the library's.
-  - At the end, it builds the report, and calls `storage.finalize` and `on_finish`.
-  - A library whose runtime works differently writes its own `RunHandle`.
-- **nutpie doesn't checkpoint in this sketch, but its format is already its own.** If nutpie adds checkpoints, the adapter lists `"checkpoint"` in its controls, and passes the bytes nutpie's Rust code produces to `recorder.checkpoint(OpaqueCheckpoint(progress=..., data=blob))`, with the chain's position when nutpie took them. It then implements `resume`, which hands each chain's bytes back to nutpie together with the recompiled model. PyMC stores the bytes as one array, and never reads them, but it still knows where each chain was.
-- **It records only the base fields**, with the default `record`. A nutpie sampler that resumes would add its settings to the record, as JSON, and rebuild its compiled model from the model, as `setup` does.
-
-### Entry points: plugging in without changing PyMC
-
-An entry point is standard Python packaging metadata. A plugin package declares, in its own `pyproject.toml`:
-
-```toml
-[project.entry-points."pymc.samplers"]
-nutpie = "nutpie.pymc_adapter:NutpieSampler"
-```
-
-A library that provides steps declares them the same way, in the `pymc.steps` group. If blackjax later provides its kernels as steps, that would be, for example, `blackjax-nuts = "blackjax.pymc_adapter:BlackjaxNUTS"`.
-
-PyMC finds installed plugins with `importlib.metadata.entry_points(group="pymc.samplers")`, by name:
-
-- **Nothing is imported until someone asks for that name.** Discovery reads metadata only.
-- **Passing an instance always works too.** `sampler=NutpieSampler(...)` needs no registration.
-- **What this buys:**
-  - PyMC stops hard-coding the list of external samplers.
-  - Version checks and output patching (`_nutpie_meets_min_version`, `patch_nutpie_idata`) move out of `pymc/sampling/mcmc.py` and into the adapters.
-  - Anyone can publish a step or a sampler that `pymc.sample` runs, without a PR to PyMC.
-
-### Versioning the extension API
-
-The dependency is on **the contract**, not on PyMC releases.
-
-- PyMC exposes a separate integer, `pymc.api.API_VERSION`. It is bumped only when the extension contracts change, with a deprecation window. The same idea is used by `__array_api_version__` and DLPack versions.
-- **`pymc.api` is the one place to import the contracts from.** Each contract is defined in the module it belongs to, such as `pymc.step_methods.base`, `pymc.storage.base` or `pymc.tuning.schedule`, and `pymc.api` re-exports every one of them. A test checks that nothing is missing.
-- **The version can be read without importing PyMC.** The build copies `API_VERSION` into PyMC's package metadata, as the name of an entry point in the `pymc.api` group. `pymc/api.py` is the only place the number is written, and `setup.py` parses it without importing PyMC.
-- The adapter module imports PyMC lazily, so the plugin library still works without PyMC installed. It reads the version and picks the matching adapter, so introspect-and-dispatch works and there is no permanent dependency:
-
-  ```python
-  from importlib.metadata import entry_points
-
-  api = max(int(ep.name) for ep in entry_points(group="pymc.api"))   # or pymc.api.API_VERSION
-  NutpieSampler = _SamplerV2 if api >= 2 else _SamplerV1
-  ```
-- The library's CI runs PyMC's conformance kit against each PyMC version it supports.
-- **Where adapters live:**
-  - In the library: recommended, because whoever knows the library maintains its adapter.
-  - In PyMC: as today.
-  - In a third package: also possible.
-
-### Security: protecting entry points from hijacking
-
-**Threat model.**
-
-- Any installed distribution can declare any entry-point name, including `nutpie`. A typosquatted package, or a compromised transitive dependency, could therefore register `nutpie` and take over `pymc.sample(sampler="nutpie")`.
-- That is the risk worth defending against.
-- An unfamiliar name such as `"jibberish"` is a different case. The user typed it, so asking for it is the user's trust decision.
-
-**What PyMC can't prevent, and why.** A malicious package that is already installed can run code without going through entry points at all:
-
-- at build time, for sdists;
-- at every interpreter start, through a `.pth` file;
-- whenever it is imported.
-
-From there it could monkeypatch `pymc` directly.
-
-So entry-point checks can't make a compromised environment safe. What they can do:
-
-- make sure a name means what the user thinks it means;
-- make collisions loud;
-- make provenance visible.
-
-The integrity of the environment as a whole depends on other tools: lockfiles with hashes, trusted publishing and attestations on the package index, and dependency review.
-
-**Failing at install time isn't possible.** Installing a wheel runs no code, and PyMC can't hook into the installation of another package. The earliest point at which PyMC sees a plugin is when it reads installed metadata.
-
-**The resolver.** It applies these rules:
-
-```python
-BUILTIN = {"pymc": ProcessSampler, "process": ProcessSampler, "inline": InlineSampler}
-RESERVED = {                         # well-known names → the distributions allowed to provide them
-    "nutpie": {"nutpie"},
-    "numpyro": {"numpyro"},
-    "blackjax": {"blackjax"},
-}
-
-def resolve_sampler(name: Sampler | str) -> Sampler:
-    if isinstance(name, Sampler):                                  # 0. an instance needs no registry
-        return name
-    if name in BUILTIN:                                            # 1. built-ins can't be shadowed
-        return BUILTIN[name]()
-    eps = entry_points(group="pymc.samplers").select(name=name)
-    if not eps:
-        raise UnknownSampler(name, available=list_samplers())
-    providers = {normalize(ep.dist.name) for ep in eps}
-    if len(eps) > 1:                                               # 2. duplicate names are an error
-        raise AmbiguousSampler(name, providers)                    #    the user passes an instance instead
-    (ep,) = eps
-    expected = RESERVED.get(name)
-    if expected is not None and normalize(ep.dist.name) not in expected:
-        raise UntrustedProvider(name, provider=ep.dist.name, expected=expected)   # 3. reserved names are pinned
-    if not plugin_policy().allows(name, ep.dist.name):             # 4. optional allowlist
-        raise PluginNotAllowed(name, ep.dist.name)
-    cls = ep.load()                                                # 5. plugin code is imported only now
-    log.info("Sampler %r from %s %s (%s)", name, ep.dist.name, ep.dist.version, ep.value)
-    return cls()
-```
-
-The resolver is backed by three more measures:
-
-- **Nothing loads automatically.**
-  - `import pymc` never scans or loads plugins.
-  - A default `pymc.sample()` never consults entry points.
-  - PyMC never chooses a plugin by itself (no "use nutpie if it's installed").
-
-  This is the difference from systems that auto-load plugins, such as pytest's `pytest11`.
-- **Provenance is recorded.** The output's attributes record the distribution name, its version and the object path. This also helps reproducibility.
-- **A check command for CI:** `python -m pymc.plugins check` lists every plugin with its provider and fails on collisions or reserved-name violations. The first registry access in a session also warns about reserved-name violations, even for names nobody requested.
-
-**Trusted providers.**
-- **Reserved names**, enforced: PyMC pins the rightful owner of the names it knows about, and a mismatch is a hard error.
-- **An opt-in allowlist** for locked-down environments, set through configuration or an environment variable such as `PYMC_PLUGINS_ALLOW=nutpie,numpyro`, plus `PYMC_DISABLE_PLUGINS=1`. We can decide on this later on.
-
-We don't warn by default on every plugin that isn't on a PyMC-maintained list because:
-
-- it's annoying
-- it implies PyMC vouches for code it might not own or review
-- it makes PyMC a gatekeeper for the ecosystem, which works against the first goal of this refactor.
-
-## Conformance kit
-
-### How it is generic
-
-Every `Step` has the same signature. `init` is a pure function of `(state, bundle)`, and so is a chain step's `transition`. A population step's `transition` and every adapter's `update` also take `comm`, which is their only way to reach other chains or members. So the kit can drive any step directly, with no sampler and no processes, by supplying the `comm` itself:
-
-- **One shard: the identity**, as for a population step that runs unsharded.
-- **Several shards: a `comm` of the kit's own**, which runs each shard in a thread of one process with its own `clone()` of the bundle, and meets them at a `threading.Barrier` (see [How `comm` works](#how-comm-works)). Cloning is what makes threads safe here (see [Threads: not supported in v1](#threads-not-supported-in-v1)).
-
-The precedent is scikit-learn's `check_estimator` and `parametrize_with_checks`.
-
-```python
-from pymc.testing.conformance import parametrize_with_checks, check_sampler
-
-@parametrize_with_checks([RandomWalk(), GHMC(damping=0.9)])
-def test_conformance(step, check):
-    check(step)
-
-def test_nutpie_sampler():
-    check_sampler(NutpieSampler())
-```
-
-- Each check is a function `check_x(obj, ctx)`. The kit selects the checks that apply from what the object under test declares: its type (`Step`, `PopulationStep` or `Sampler`), its `requirements`, its `stats` and its `Params`.
-- Reference models live in `pymc.testing.reference_models`. Each pairs a model with a way to draw *exact* samples from its posterior:
-  - iid normal;
-  - a correlated normal with condition number 10³;
-  - a bounded variable with a transform;
-  - a discrete variable;
-  - a mixed model;
-  - a target for population steps.
-
-  The kit picks models according to `competence` and `requirements`.
-- With fixed seeds the statistical checks aren't flaky: a given seed either always passes or always fails. Tolerances are calibrated to Monte Carlo standard error so that false failures are very rare.
-
-### The checks
-
-| Check | How |
-|---|---|
-| Contract and types | `init` and `transition` return the declared `State`; the returned stats match the declared names, dtypes and shapes; the step, state and bundle pickle, for workers; the step records as its registry name and arguments, and the state field by field, and both come back equal; an `extendable` step's `finalize` returns its state unchanged. |
-| Purity | Snapshot the state, then `transition` the original and the snapshot: the outputs are identical, and an unrelated snapshot is unchanged. |
-| Resumability | Record the state mid-run, rebuild it from the record and continue: the result is bitwise identical to an uninterrupted run. This follows from purity. |
-| **Invariance** (the important one) | With params frozen, start M chains (e.g. 2,000) from **exact** draws of the reference posterior, plus exact auxiliary state such as GHMC's momentum. Run k steps. The M end points must still follow the posterior: per-coordinate KS tests and tests of mean and covariance, Bonferroni-corrected. It needs no convergence, so it is cheap and catches most bugs. |
-| Joint distribution test | Geweke's "getting it right" test: on a model whose data can be simulated, alternate between drawing data given θ and applying the step to θ given the data. θ's marginal must match the prior. |
-| Adapters | Pure; frozen in non-adaptive phases; a covariance adapter recovers a known covariance on a Gaussian. For `validity="diminishing"`, the parameter changes shrink as declared. |
-| Population (SPMD) | Runs with 1, 2 and 3 shards agree; the group's hyperparameters and RNG are identical on every shard; a group checkpointed on 2 shards resumes on 3 with the same draws. |
-| Composition | Invariance still holds inside a compound step alongside a reference step. |
-| Storage | Draws and checkpoints round-trip; after a simulated crash, `resume` reproduces an uninterrupted run, also from a checkpoint taken at a phase end; a `ChainWriter` pickles when `worker_writes` is set; a second run on a locked storage raises; `to_datatree()` includes the run record and each chain's latest checkpoint, and survives `to_netcdf` and `to_zarr`; nothing it stores is pickled, except under `allow_pickle`; what `capabilities` excludes, such as varying shapes, raises. |
-| Samplers | Setup honours the settings the sampler accepts: `initvals` reach the starting points, `model_transform` reaches the bundle, and the same `random_seed` gives the same draws. An argument outside `accepts` raises before setup. A bad schedule raises before anything is compiled. The controls listed in `capabilities` work (pause stops progress; cancel leaves valid partial output). The run's events arrive in order. Translated batches validate against `RawDraws`. Draw counts match. Checkpoints decode with the sampler's codec, into the sampler's `ChainCheckpoint` subclass, with the position stored in their header; a checkpoint of another format raises before decoding. For a sampler with `extend`: a run extended by k draws gives the same draws as one whose schedule had the extra phase from the start, also after a crash during the extension. |
-| Calibration (optional, heavy) | SBC. |
-
-The kit builds on `StepMethodTester` in `tests/helpers.py`, which already round-trips `sampling_state`.
 
 ## Lowering the loop to an accelerated language (future)
 
@@ -3355,11 +3649,13 @@ The design allows the canonical loop to run in JAX or numba, provided three cond
 
 This is why `SamplerCapabilities.progress` has a `"per_chunk"` value, and why steps are not allowed to call back into storage or monitors from inside `transition`.
 
-## Open questions
+# Open questions
 
 - The names `Step` and `Sampler`, or the alternative `Sampler` and `Executor` (see [Naming: `Step` and `Sampler`](#naming-step-and-sampler-open-for-discussion)).
+- The public names of what users pass to `sampler=` and of the two-stage API. `StepSampler`, `SMCSampler`, `InlineRunner`, `ProcessRunner`, `get_sampler`, `setup_sampling` and `PreparedRun` are names in the code. Users could get shorter ones, such as `pm.MCMC(...)` and `pm.SMC(...)`, or the meeting notes' `pm.nuts(target_accept=0.9)`, which would build `StepSampler(step=pm.NUTS(target_accept=0.9))`.
 - Where `pm.NUTS`, `pm.Metropolis` and the other public names point once new steps exist: the legacy classes until a deprecation, or the new steps, with the legacy classes moved to a legacy module.
 - The Storage and Monitor contracts, to be settled in M3, using the external samplers as the stress test.
+- How a library's sampler that brings its own storage or progress display, such as nutpie's storage or blackjax's progress bar, fits `pymc.sample`: whether it rejects `storage=` and `monitor=` or adapts them, how its result still becomes the `DataTree` that `pymc.sample` returns, and which conformance checks then apply.
 - Schedules built lazily. Storage is allocated at `begin` for the bound of the whole schedule, which a lazy schedule doesn't know. Either lazy schedules go, or one declares a bound for all its phases.
 - How `finalize` trims when chains end a phase at different iterations, as with a wall time per chain, or a run-scoped condition that reaches each chain at its own next control point. It can pad the shorter chains, or the sampler can end the phase at a common iteration, as it does for coupled chains.
 - Whether `progressbar` stays as a permanent shorthand, and how long the deprecation period for the other superseded arguments lasts.
@@ -3370,7 +3666,7 @@ This is why `SamplerCapabilities.progress` has a `"per_chunk"` value, and why st
 - How the bar shows SMC's progress. The stages' bound gives it a total, but beta is the real measure, as in today's SMC progress bar. For example, `ProgressEvent` could carry a fraction that a sampler sets, and `SMCSampler` would set it to beta.
 - Mixing chain and population steps in one compound (shelved).
 
-### Naming: `Step` and `Sampler` (open for discussion)
+## Naming: `Step` and `Sampler` (open for discussion)
 
 The design rests on two abstractions. This section proposes names for them and offers an alternative.
 
@@ -3380,26 +3676,26 @@ The design rests on two abstractions. This section proposes names for them and o
   - It consists of configuration plus pure functions; the central one is `transition(state, bundle) -> (state, stats, signals)`.
   - Examples: NUTS, Metropolis, Slice, DE-MC, a wrapped external kernel.
   - It knows nothing about how many iterations it will run, whether it is tuning, processes, storage or progress bars.
-- **`Sampler`**: sets up a run and produces its samples. It owns:
+- **`Sampler`**: an algorithm with all its settings, which sets up a run and produces its samples. It owns:
   - setup, which turns the model and the arguments into a `RunSpec`;
   - the loop, which runs steps or an external library's algorithm;
   - the schedule of phases and adapters, and the stop conditions;
-  - parallelism, and one RNG stream per chain;
-  - writing to storage and reporting to monitors;
-  - the pause, stop and cancel controls.
+  - one RNG stream per chain;
+  - writing to storage and reporting to monitors.
 
-  Examples: `InlineSampler`, `ProcessSampler`, or a whole loop of its own: `SMCSampler`'s, or an external library's (`NutpieSampler`).
+  Examples: `StepSampler`, which runs PyMC's steps, or a whole loop of its own: `SMCSampler`'s, or an external library's (`NutpieSampler`).
+- **`Runner`**: where PyMC's samplers run their chains, and the pause, stop and cancel controls. It knows nothing about steps. Examples: `InlineRunner`, `ProcessRunner`. An external library's sampler is its own runner.
 
 **Why they are separate**
 
 A step is a mathematical object, a Markov kernel, so it can be tested in isolation; that is what the conformance kit does. A sampler is an engineering object: concurrency, I/O and control. Keeping them apart has two consequences:
 
 - Any step runs under any step sampler that supports it.
-- Extension authors have a clear choice: write a `Step` for a new algorithm, or a `Sampler` for a new way of running algorithms (an external library's loop, a cluster, a GPU loop).
+- Extension authors have a clear choice: write a `Step` for a new transition, or a `Sampler` for an algorithm that runs its own loop (an external library's, a GPU loop). A new place to run PyMC's samplers, such as a cluster, would be a runner.
 
 **Why these names make sense**
 
-1. **They continue PyMC's own vocabulary.** Users already pass `step=pm.NUTS(...)` to `pm.sample`, and the module is called `pymc.step_methods`. The new `Step` is what `step=` has always accepted, now with a formal contract.
+1. **They continue PyMC's own vocabulary.** Users already pass `step=pm.NUTS(...)` to `pm.sample`, and the module is called `pymc.step_methods`. The new `Step` is what `step=` has always accepted, now with a formal contract, and it moves with the other settings of the algorithm into `StepSampler(step=...)`.
 2. **They continue the vocabulary users already apply to external libraries.** `nuts_sampler="nutpie"` selects "the nutpie sampler", and `sampler="nutpie"` selects the same thing.
 3. **They read literally.** A sampler is what produces samples, and `pm.sample` hands the work to a `Sampler`. A step is one move of the chain.
 4. **Splitting an algorithm into `init` and `step` functions is familiar from blackjax.**
@@ -3408,7 +3704,7 @@ A step is a mathematical object, a Markov kernel, so it can be tested in isolati
 
 - **Clashes with legacy names during migration.** `BlockedStep`, `ArrayStep` and `CompoundStep` already exist in `pymc.step_methods`. The new types live in new modules, such as `pymc.step_methods.base`, and are imported from `pymc.api`. The new compound type also needs a name that doesn't shadow the legacy `CompoundStep` while both exist, for example `GibbsStep`. This document calls it `CompoundStep` for readability.
 - **The transition method can't also be called `step`**, or generic code reads `step.step(state, bundle)`. This document calls it `transition`.
-- **Elsewhere, "sampler" often means the algorithm**, as in "the NUTS sampler", or emcee's `EnsembleSampler`. Some readers will expect `Sampler` to be the algorithm.
+- **Elsewhere, "sampler" often means the algorithm**, as in "the NUTS sampler", or emcee's `EnsembleSampler`. Some readers will expect `Sampler` to be the algorithm. Now that a sampler holds all of its algorithm's settings, that reading is mostly right, but one transition of the algorithm is still a `Step`.
 
 **The alternative: `Sampler` for the algorithm, `Executor` for the loop**
 
@@ -3420,6 +3716,8 @@ A step is a mathematical object, a Markov kernel, so it can be tested in isolati
 
 Other libraries use `Kernel` or `TransitionKernel` for the algorithm (numpyro, TensorFlow Probability) and a runner for the loop (numpyro's `MCMC`).
 
+The runners already take part of this alternative: they are where the loop runs, as an executor would be, under a name that doesn't suggest `concurrent.futures`.
+
 | Concept | Proposed | Alternative |
 |---|---|---|
 | One transition | `Step` | `Sampler` |
@@ -3427,9 +3725,10 @@ Other libraries use `Kernel` or `TransitionKernel` for the algorithm (numpyro, T
 | Its transition method | `transition` | `step` |
 | A population transition | `PopulationStep` | `PopulationSampler` |
 | Gibbs composition of blocks | `CompoundStep` (or `GibbsStep`) | `CompoundSampler` |
-| The loop | `Sampler` | `Executor` |
+| An algorithm with its settings, and its loop | `Sampler` | `Executor` |
 | Its declared capabilities | `SamplerCapabilities` | `ExecutorCapabilities` |
-| PyMC's loops | `InlineSampler`, `ProcessSampler` | `InlineExecutor`, `ProcessExecutor` |
-| Loops that carry their own algorithm | `SMCSampler`, `NutpieSampler` | `SMCExecutor`, `NutpieExecutor` |
-| `pymc.sample` arguments | `step=` (existing), `sampler=` (new) | `step=` (existing, now taking a `Sampler`), `executor=` (new) |
-| Entry-point groups | `pymc.steps`, `pymc.samplers` | `pymc.samplers`, `pymc.executors` |
+| PyMC's samplers | `StepSampler`, `SMCSampler` | `StepExecutor`, `SMCExecutor` |
+| Where PyMC's samplers run their chains | `InlineRunner`, `ProcessRunner` | the same |
+| Loops that carry their own algorithm | `NutpieSampler` | `NutpieExecutor` |
+| `pymc.sample` arguments | `sampler=` (new); `step=` deprecated, moving into `StepSampler(step=...)` | `step=` (existing, now taking a `Sampler`), `executor=` (new) |
+| Entry-point groups | `pymc.steps`, `pymc.adapters`, `pymc.samplers` | `pymc.samplers`, `pymc.adapters`, `pymc.executors` |
