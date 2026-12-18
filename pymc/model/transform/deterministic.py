@@ -51,7 +51,6 @@ class ModelAnchor(Op):
 
 @node_rewriter([ModelAnchor])
 def local_remove_anchor(fgraph, node):
-    """Replace an anchor with its input, restoring the name stored on the anchor."""
     [inp] = node.inputs
     inp.name = node.op.name
     return [inp]

@@ -56,10 +56,6 @@ def prune_vars_detached_from_observed(model: Model) -> Model:
 
 
 def parse_vars(model: Model, vars: ModelVariable | Sequence[ModelVariable]) -> list[Variable]:
-    """Return a list of variables from a single name or variable, or a list or tuple of them.
-
-    Resolve names in the model and leave supplied variables unchanged.
-    """
     if isinstance(vars, list | tuple):
         vars_seq = vars
     else:

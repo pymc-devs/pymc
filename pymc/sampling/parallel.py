@@ -53,9 +53,10 @@ logger = logging.getLogger(__name__)
 
 
 class ParallelSamplingError(Exception):
-    """A chain failed in a worker process.
+    """A sampling worker failed.
 
-    If the worker sent an exception, inspect ``__cause__`` for its traceback.
+    If the worker sent an exception, ``__cause__`` holds that exception.
+    Its own ``__cause__`` contains the formatted traceback from the worker.
     """
 
     def __init__(self, message, chain):
@@ -65,8 +66,6 @@ class ParallelSamplingError(Exception):
 
 # Taken from https://hg.python.org/cpython/rev/c4f92b597074
 class RemoteTraceback(Exception):
-    """The formatted worker traceback attached as the cause of an exception."""
-
     def __init__(self, tb):
         self.tb = tb
 
@@ -76,8 +75,6 @@ class RemoteTraceback(Exception):
 
 
 class ExceptionWithTraceback:
-    """A picklable wrapper that preserves a worker exception's traceback text."""
-
     def __init__(self, exc, tb):
         tb = traceback.format_exception(type(exc), exc, tb)
         tb = "".join(tb)
@@ -90,7 +87,6 @@ class ExceptionWithTraceback:
 
 
 def rebuild_exc(exc, tb):
-    """Restore an unpickled exception with the remote traceback as its cause."""
     exc.__cause__ = RemoteTraceback(tb)
     return exc
 
@@ -424,9 +420,11 @@ class ProcessAdapter:
 
     @staticmethod
     def recv_draw(processes, timeout=3600):
-        """Wait for a worker message and return the worker and its draw metadata.
+        """Wait for a draw and return ``(worker, is_last, draw_idx, tuning, stats)``.
 
-        A ``writing_done`` message restores access to that worker's ``shared_point_view``.
+        The point is in ``worker.shared_point_view``, not in the tuple. Copy any
+        values you need to keep before calling ``worker.write_next()`` or
+        ``worker.abort()``.
         """
         if not processes:
             raise ValueError("No processes.")
@@ -483,8 +481,6 @@ Draw = namedtuple("Draw", ["chain", "is_last", "draw_idx", "tuning", "stats", "p
 
 
 class ParallelSampler:
-    """A context manager that runs chains in worker processes and yields draws as they arrive."""
-
     def __init__(
         self,
         *,
