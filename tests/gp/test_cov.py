@@ -627,6 +627,12 @@ class TestMatern32:
         npt.assert_allclose(true_1d_psd, test_1d_psd, atol=1e-5)
 
 
+@pytest.mark.parametrize("cov_class", [pm.gp.cov.Matern52, pm.gp.cov.Matern32])
+def test_matern_does_not_upcast_to_float64(cov_class):
+    with pytensor.config.change_flags(floatX="float32", warn_float64="raise"):
+        assert cov_class(1, ls=0.1)(pt.matrix("X")).dtype == "float32"
+
+
 class TestMatern12:
     def test_1d(self):
         X = np.linspace(0, 1, 10)[:, None]

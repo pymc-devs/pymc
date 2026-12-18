@@ -2755,3 +2755,24 @@ def test_precision_mv_normal_optimization():
         y_logp_fn(y=y_test, Q=Q_test),
         st.multivariate_normal.logpdf(y_test, mu_test, cov=Sigma_test),
     )
+
+
+@pytest.mark.parametrize(
+    "build_output",
+    [
+        lambda: logp(pm.MvNormal.dist(mu=pt.vector("mu"), chol=pt.matrix("chol")), pt.vector()),
+        lambda: logp(
+            pm.MatrixNormal.dist(
+                mu=pt.matrix("mu"), rowchol=pt.matrix("rowchol"), colchol=pt.matrix("colchol")
+            ),
+            pt.matrix(),
+        ),
+        lambda: logp(pm.Wishart.dist(nu=4.0, V=pt.matrix("V")), pt.matrix()),
+        lambda: logp(pm.LKJCorr.dist(n=3, eta=2.0), pt.matrix(shape=(3, 3))),
+        lambda: logp(pm.StickBreakingWeights.dist(alpha=2.0, K=4), pt.vector(shape=(5,))),
+    ],
+    ids=["MvNormal", "MatrixNormal", "Wishart", "LKJCorr", "StickBreakingWeights"],
+)
+def test_logp_does_not_upcast_to_float64(build_output):
+    with pytensor.config.change_flags(floatX="float32", warn_float64="raise"):
+        assert build_output().dtype == "float32"

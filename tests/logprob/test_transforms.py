@@ -846,3 +846,15 @@ def test_invalid_broadcasted_transform_rv_fails():
     # This logp derivation should fail or count only once the values that are broadcasted
     logprob = logp(y_rv, y_vv)
     assert logprob.eval({y_vv: [0, 0, 0, 0], loc: [0, 0, 0, 0]}).shape == ()
+
+
+@pytest.mark.parametrize(
+    "transform_func",
+    [pt.log2, pt.log10, pt.exp2, lambda x: x**3],
+    ids=["log2", "log10", "exp2", "power"],
+)
+def test_transform_logp_does_not_upcast_to_float64(transform_func):
+    with pytensor.config.change_flags(floatX="float32", warn_float64="raise"):
+        base_rv = pt.random.normal(name="base_rv")
+        vv = pt.scalar("vv")
+        assert logp(transform_func(base_rv), vv).dtype == "float32"
