@@ -100,7 +100,7 @@ def calc_eigenvalues(L: TensorLike, m: Sequence[int], boundary: BoundaryLike = "
     boundaries = _boundary_per_dim(boundary, len(m))
     j0 = [_BOUNDARY_CONDITIONS[b][0] for b in boundaries]
     S = np.meshgrid(*[np.arange(j0[d], j0[d] + m[d]) for d in range(len(m))])
-    S_arr = np.vstack([s.flatten() for s in S]).T
+    S_arr = np.vstack([s.flatten() for s in S]).T.astype(pytensor.config.floatX)
 
     return np.square((np.pi * S_arr) / (2 * L))
 
