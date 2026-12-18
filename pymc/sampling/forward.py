@@ -12,6 +12,8 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
+"""Forward sampling and predictive simulation for PyMC models."""
+
 import logging
 import warnings
 

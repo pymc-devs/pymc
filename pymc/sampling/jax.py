@@ -11,6 +11,9 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
+
+"""JAX compilation and NUTS sampling with BlackJAX and NumPyro."""
+
 import logging
 import os
 import re
@@ -114,6 +117,12 @@ def get_jaxified_graph(
 
 
 def get_jaxified_logp(model: Model, negative_logp: bool = True) -> Callable[[ArrayLike], jax.Array]:
+    """Compile the model log probability into a JAX callable.
+
+    The callable takes a sequence of values in ``model.value_vars`` order.
+    It returns the log probability by default, or its negation when
+    ``negative_logp=False``.
+    """
     model_logp = model.logp()
     if not negative_logp:
         model_logp = -model_logp

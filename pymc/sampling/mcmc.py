@@ -12,6 +12,8 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
+"""Markov chain Monte Carlo sampling and initialization for PyMC models."""
+
 from __future__ import annotations
 
 import contextlib

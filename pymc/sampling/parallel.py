@@ -11,6 +11,9 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
+
+"""Multiprocess sampling and coordination of MCMC chains."""
+
 from __future__ import annotations
 
 import ctypes
@@ -53,6 +56,8 @@ logger = logging.getLogger(__name__)
 
 
 class ParallelSamplingError(Exception):
+    """A sampling failure associated with a specific worker chain."""
+
     def __init__(self, message, chain):
         super().__init__(message)
         self._chain = chain
@@ -60,6 +65,8 @@ class ParallelSamplingError(Exception):
 
 # Taken from https://hg.python.org/cpython/rev/c4f92b597074
 class RemoteTraceback(Exception):
+    """The formatted worker traceback attached as the cause of an exception."""
+
     def __init__(self, tb):
         self.tb = tb
 
@@ -69,6 +76,8 @@ class RemoteTraceback(Exception):
 
 
 class ExceptionWithTraceback:
+    """A picklable wrapper that preserves a worker exception's traceback text."""
+
     def __init__(self, exc, tb):
         tb = traceback.format_exception(type(exc), exc, tb)
         tb = "".join(tb)
@@ -81,6 +90,7 @@ class ExceptionWithTraceback:
 
 
 def rebuild_exc(exc, tb):
+    """Restore an unpickled exception with the remote traceback as its cause."""
     exc.__cause__ = RemoteTraceback(tb)
     return exc
 
@@ -391,23 +401,37 @@ class ProcessAdapter:
             raise
 
     def start(self):
+        """Tell the worker process to begin sampling."""
         self._send("start")
 
     def write_next(self):
+        """Ask the worker to write its next draw to shared memory.
+
+        Copy any values you need before calling this method. Existing views still
+        point to the buffer the worker overwrites. Access through ``shared_point_view``
+        resumes when ``recv_draw`` receives the next draw from this worker.
+        """
         self._readable = False
         self._send("write_next")
 
     def abort(self):
+        """Ask the worker process to stop."""
         self._send("abort")
 
     def join(self, timeout=None):
+        """Wait for the worker process to exit, up to the given timeout."""
         self._process.join(timeout)
 
     def terminate(self):
+        """Force the worker process to stop."""
         self._process.terminate()
 
     @staticmethod
     def recv_draw(processes, timeout=3600):
+        """Wait for a worker message and return the worker and its draw metadata.
+
+        A ``writing_done`` message restores access to that worker's ``shared_point_view``.
+        """
         if not processes:
             raise ValueError("No processes.")
         pipes = [proc._msg_pipe for proc in processes]
@@ -436,6 +460,7 @@ class ProcessAdapter:
 
     @staticmethod
     def terminate_all(processes, patience=2):
+        """Request worker shutdown and attempt to join each worker."""
         for process in processes:
             try:
                 process.abort()
@@ -463,6 +488,8 @@ Draw = namedtuple("Draw", ["chain", "is_last", "draw_idx", "tuning", "stats", "p
 
 
 class ParallelSampler:
+    """A context manager that runs chains in worker processes and yields draws as they arrive."""
+
     def __init__(
         self,
         *,

@@ -11,6 +11,9 @@
 #   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
+
+"""Utilities for pruning model graphs and replacing minibatches with full inputs."""
+
 from collections.abc import Sequence
 
 from pytensor.graph import ancestors
@@ -56,6 +59,10 @@ def prune_vars_detached_from_observed(model: Model) -> Model:
 
 
 def parse_vars(model: Model, vars: ModelVariable | Sequence[ModelVariable]) -> list[Variable]:
+    """Return a list of variables from a single name or variable, or a list or tuple of them.
+
+    Resolve names in the model and leave supplied variables unchanged.
+    """
     if isinstance(vars, list | tuple):
         vars_seq = vars
     else:
