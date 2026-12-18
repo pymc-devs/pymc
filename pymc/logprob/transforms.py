@@ -424,9 +424,9 @@ def measurable_special_log_to_log(fgraph, node):
     if isinstance(node.op.scalar_op, Log1mexp):
         return [pt.log(1 - pt.exp(inp))]
     if isinstance(node.op.scalar_op, Log2):
-        return [pt.log(inp) / pt.log(2)]
+        return [pt.log(inp) / pt.log(2.0)]
     if isinstance(node.op.scalar_op, Log10):
-        return [pt.log(inp) / pt.log(10)]
+        return [pt.log(inp) / pt.log(10.0)]
 
 
 @node_rewriter([expm1, sigmoid, exp2])
@@ -437,7 +437,7 @@ def measurable_special_exp_to_exp(fgraph, node):
 
     [inp] = node.inputs
     if isinstance(node.op.scalar_op, Exp2):
-        return [pt.exp(pt.log(2) * inp)]
+        return [pt.exp(pt.log(2.0) * inp)]
     if isinstance(node.op.scalar_op, Expm1):
         return [pt.add(pt.exp(inp), -1)]
     if isinstance(node.op.scalar_op, Sigmoid):
@@ -937,7 +937,7 @@ class PowerTransform(Transform):
         inv_power = 1 / self.power
 
         # Note: This fails for value==0
-        res = np.log(np.abs(inv_power)) + (inv_power - 1) * pt.log(pt.abs(value))
+        res = pt.log(abs(inv_power)) + (inv_power - 1) * pt.log(pt.abs(value))
 
         # Powers that don't admit negative values
         if (np.abs(self.power) < 1) or (self.power % 2 == 0):
