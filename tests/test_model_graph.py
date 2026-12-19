@@ -698,3 +698,15 @@ def test_model_to_mermaid_with_variable_with_space():
     %% Plates:
     """)
     assert model_to_mermaid(variable_with_space) == expected_mermaid_string.strip()
+
+
+def test_plates_do_not_draw_variables() -> None:
+    with pm.Model(coords={"group": range(3)}) as model:
+        data = pm.Data("data", np.zeros((5, 3)))
+        flat = pm.Flat("flat", dims="group")
+        pm.Deterministic("mu", data + flat)
+
+    assert {plate.dim_info for plate in ModelGraph(model).get_plates()} == {
+        DimInfo(names=("group",), lengths=(3,)),
+        DimInfo(names=(None, None), lengths=(5, 3)),
+    }
