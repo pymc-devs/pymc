@@ -53,6 +53,12 @@ logger = logging.getLogger(__name__)
 
 
 class ParallelSamplingError(Exception):
+    """A sampling worker failed.
+
+    If the worker sent an exception, ``__cause__`` holds that exception.
+    Its own ``__cause__`` contains the formatted traceback from the worker.
+    """
+
     def __init__(self, message, chain):
         super().__init__(message)
         self._chain = chain
@@ -394,6 +400,12 @@ class ProcessAdapter:
         self._send("start")
 
     def write_next(self):
+        """Ask the worker to write its next draw to shared memory.
+
+        Copy any values you need before calling this method. Existing views still
+        point to the buffer the worker overwrites. Access through ``shared_point_view``
+        resumes when ``recv_draw`` receives the next draw from this worker.
+        """
         self._readable = False
         self._send("write_next")
 
@@ -408,6 +420,12 @@ class ProcessAdapter:
 
     @staticmethod
     def recv_draw(processes, timeout=3600):
+        """Wait for a draw and return ``(worker, is_last, draw_idx, tuning, stats)``.
+
+        The point is in ``worker.shared_point_view``, not in the tuple. Copy any
+        values you need to keep before calling ``worker.write_next()`` or
+        ``worker.abort()``.
+        """
         if not processes:
             raise ValueError("No processes.")
         pipes = [proc._msg_pipe for proc in processes]

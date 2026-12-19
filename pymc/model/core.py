@@ -467,6 +467,16 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
     def get_context(
         cls, error_if_none: bool = True, allow_block_model_access: bool = False
     ) -> BaseModel | None:
+        """Return the innermost active model.
+
+        Parameters
+        ----------
+        error_if_none : bool, default True
+            Raise ``TypeError`` if no model is active. If false, return ``None`` instead.
+        allow_block_model_access : bool, default False
+            Return an active ``BlockModelAccess`` context instead of raising
+            ``BlockModelAccessError``.
+        """
         model = MODEL_MANAGER.current_context
         if isinstance(model, BlockModelAccess) and not allow_block_model_access:
             raise BlockModelAccessError(model.error_msg_on_access)
@@ -905,6 +915,11 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
         return self._dim_lengths
 
     def shape_from_dims(self, dims):
+        """Return the shape implied by the given dimensions' coordinate values.
+
+        Each name must identify a distinct registered dimension. Dimensions without
+        coordinate values do not contribute to the shape.
+        """
         shape = []
         if len(set(dims)) != len(dims):
             raise ValueError("Can not contain the same dimension name twice.")
@@ -1839,6 +1854,23 @@ class Model(BaseModel):
         point_fn: bool = True,
         **kwargs,
     ) -> PointFunc | Function:
+        """Compile a PyTensor function in this model's context.
+
+        Parameters
+        ----------
+        outs : Variable or sequence of Variable
+            Symbolic outputs to compute.
+        inputs : sequence of Variable, optional
+            Symbolic inputs. If omitted, infer them from the outputs. Specify their
+            order explicitly if there is more than one input and ``point_fn`` is false.
+        mode : optional
+            PyTensor compilation mode.
+        point_fn : bool, default True
+            Wrap the function in a ``PointFunc`` that takes a dictionary keyed by input
+            variable name. If false, return the compiled PyTensor function directly.
+        **kwargs
+            Additional options passed to :func:`pymc.pytensorf.compile`.
+        """
         if inputs is None:
             inputs = list(explicit_graph_inputs(outs))
             if (not point_fn) and len(inputs) > 1:
@@ -2298,6 +2330,14 @@ class FrozenModel(BaseModel):
         point_fn: bool = True,
         **kwargs,
     ) -> PointFunc | Function:
+        """Compile a PyTensor function, reusing a cached compilation when possible.
+
+        The arguments are the same as for :meth:`Model.compile_fn`. Each call to
+        ``compile_fn`` reseeds cached random number generators using ``random_seed``.
+        Calling the returned function does not reseed them. If the compilation mode
+        copies the generators at compile time and the graph updates them, ``compile_fn``
+        compiles a fresh function instead.
+        """
         if inputs is None:
             inputs = list(explicit_graph_inputs(outs))
             if (not point_fn) and len(inputs) > 1:
