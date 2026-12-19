@@ -19,6 +19,7 @@ from sys import stderr
 from typing import Any, Self
 
 from rich.box import SIMPLE_HEAD
+from rich.color import Color
 from rich.console import Console, ConsoleOptions, RenderResult
 from rich.progress import (
     BarColumn,
@@ -150,10 +151,10 @@ class CustomBarColumn(BarColumn):
     """Bar column that recolors on divergences and renders a separator marker."""
 
     def __init__(self, *args, failing_color: str = "red", **kwargs):
-        from matplotlib.colors import to_rgb
-
+        # Resolve the failure color with Rich, which is already a dependency.
+        # matplotlib is not a PyMC dependency, so it must not be imported here.
         self.failing_color = failing_color
-        self.failing_rgb = [int(x * 255) for x in to_rgb(self.failing_color)]
+        self.failing_rgb = list(Color.parse(failing_color).get_truecolor())
 
         super().__init__(*args, **kwargs)
 
@@ -264,7 +265,7 @@ class RichProgressBackend:
             CustomBarColumn(
                 bar_width=None,
                 table_column=Column("Progress", ratio=2),
-                failing_color="tab:red",
+                failing_color="#d62728",
                 complete_style=Style.parse("rgb(31,119,180)"),
                 finished_style=Style.parse("rgb(31,119,180)"),
             ),
