@@ -40,7 +40,7 @@ import pytest
 
 from pytensor import function
 from pytensor import tensor as pt
-from pytensor.compile import get_default_mode
+from pytensor.compile import Mode, get_default_mode
 from pytensor.graph.basic import equal_computations
 from pytensor.graph.replace import clone_replace
 from pytensor.graph.traversal import ancestors, explicit_graph_inputs
@@ -62,25 +62,28 @@ from pymc.logprob.utils import (
 from pymc.testing import assert_no_rvs
 from tests.logprob.utils import create_pytensor_params, scipy_logprob_tester
 
+pytestmark = pytest.mark.filterwarnings("error")
+
 
 class TestReplaceRVsByValues:
     @pytest.mark.parametrize("symbolic_rv", (False, True))
     @pytest.mark.parametrize("apply_transforms", (True, False))
     def test_basic(self, symbolic_rv, apply_transforms):
         # Interval transform between last two arguments
-        interval = (
-            Interval(bounds_fn=lambda *args: (args[-2], args[-1])) if apply_transforms else None
-        )
+        if apply_transforms:
+            transform_kwargs = {"transform": Interval(bounds_fn=lambda *args: (args[-2], args[-1]))}
+        else:
+            transform_kwargs = {"default_transform": None}
 
         with pm.Model() as m:
             a = pm.Uniform("a", 0.0, 1.0)
             if symbolic_rv:
                 raw_b = pm.Uniform.dist(0, a + 1.0)
-                b = pm.Censored("b", raw_b, lower=0, upper=a + 1.0, transform=interval)
+                b = pm.Censored("b", raw_b, lower=0, upper=a + 1.0, **transform_kwargs)
                 # If not True, another distribution has to be used
                 assert isinstance(b.owner.op, SymbolicRandomVariable)
             else:
-                b = pm.Uniform("b", 0, a + 1.0, transform=interval)
+                b = pm.Uniform("b", 0, a + 1.0, **transform_kwargs)
             c = pm.Normal("c")
             d = pt.log(c + b) + 2.0
 
@@ -132,15 +135,19 @@ class TestReplaceRVsByValues:
 
     def test_intermediate_rv(self):
         """Test that function replaces values above an intermediate RV."""
-        a = pt.random.uniform(0.0, 1.0)
+        _, a = pt.random.uniform(
+            0.0, 1.0, rng=pt.random.shared_rng(seed=None), return_next_rng=True
+        )
         a.name = "a"
         a.tag.value_var = a_value_var = a.clone()
 
-        b = pt.random.uniform(0, a + 1.0)
+        _, b = pt.random.uniform(
+            0, a + 1.0, rng=pt.random.shared_rng(seed=None), return_next_rng=True
+        )
         b.name = "b"
         b.tag.value_var = b.clone()
 
-        c = pt.random.normal()
+        _, c = pt.random.normal(rng=pt.random.shared_rng(seed=None), return_next_rng=True)
         c.name = "c"
         c.tag.value_var = c_value_var = c.clone()
 
@@ -271,7 +278,9 @@ class TestReplaceRVsByValues:
 def test_CheckParameter():
     mu = pt.constant(0)
     sigma = pt.scalar("sigma")
-    x_rv = pt.random.normal(mu, sigma, name="x")
+    _, x_rv = pt.random.normal(
+        mu, sigma, name="x", rng=pt.random.shared_rng(seed=None), return_next_rng=True
+    )
     x_vv = pt.constant(0)
     x_logp = logp(x_rv, x_vv)
 
@@ -281,8 +290,14 @@ def test_CheckParameter():
 
 
 def test_dirac_delta():
+    # Compile with the Python linker: DiracDelta is a dummy Op with no
+    # numba implementation, and the default (numba) linker would emit an
+    # unrelated object-mode fallback warning at compile time. The warning
+    # under test is the one raised by DiracDelta.perform at call time.
     fn = pytensor.function(
-        [], dirac_delta(pt.as_tensor(1)), mode=get_default_mode().excluding("useless")
+        [],
+        dirac_delta(pt.as_tensor(1)),
+        mode=Mode(linker="py", optimizer=get_default_mode().optimizer),
     )
     with pytest.warns(UserWarning, match=".*DiracDelta.*"):
         assert np.array_equal(fn(), 1)
@@ -309,10 +324,10 @@ def test_dirac_delta_logprob(dist_params, obs):
 
 
 def test_check_potential_measurability():
-    x1 = pt.random.normal()
+    _, x1 = pt.random.normal(rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     x1_valued = valued_rv(x1, x1.type())
 
-    x2 = pt.random.normal()
+    _, x2 = pt.random.normal(rng=pt.random.shared_rng(seed=None), return_next_rng=True)
     x2_valued = valued_rv(x2, x2.type())
 
     x3 = pt.scalar("x3")
