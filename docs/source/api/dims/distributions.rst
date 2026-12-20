@@ -41,6 +41,7 @@ Vector distributions
    :template: distribution.rst
 
    Categorical
+   LKJCorr
    Multinomial
    MvNormal
    ZeroSumNormal

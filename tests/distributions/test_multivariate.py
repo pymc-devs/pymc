@@ -2402,6 +2402,20 @@ def test_LKJCorr_default_transform():
     assert np.isfinite(fn(x_val)).all()
 
 
+def test_LKJCorr_coord_dims():
+    # Coord lengths are shared variables: the random scan must take them as explicit inputs,
+    # and logp must accept a non-constant n
+    coords = {"batch": range(2), "a": range(3), "b": range(3)}
+    with pm.Model(coords=coords) as m:
+        x = pm.LKJCorr("x", n=m.dim_lengths["a"], eta=2.0, dims=("batch", "a", "b"))
+    with pm.Model() as ref:
+        pm.LKJCorr("x", n=3, eta=2.0, shape=(2, 3, 3))
+
+    assert pm.draw(x).shape == (2, 3, 3)
+    point = {"x_cholesky_corr__": np.random.default_rng(0).normal(size=(2, 3))}
+    np.testing.assert_allclose(m.compile_logp()(point), ref.compile_logp()(point))
+
+
 class TestLKJCholeskyCovRandom(BaseTestDistributionRandom):
     pymc_dist = _LKJCholeskyCov
     pymc_dist_params = {"n": 3, "eta": 1.0, "sd_dist": pm.DiracDelta.dist([0.5, 1.0, 2.0])}
