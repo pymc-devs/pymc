@@ -21,8 +21,9 @@ from pytensor.xtensor import as_xtensor
 
 import pymc.distributions as regular_distributions
 
-from pymc import Model
-from pymc.dims import Categorical, Dirichlet, Multinomial, MvNormal, ZeroSumNormal
+from pymc import Model, draw
+from pymc.dims import Categorical, Dirichlet, LKJCorr, Multinomial, MvNormal, ZeroSumNormal
+from pymc.model.fgraph import clone_model
 from tests.dims.utils import assert_equivalent_logp_graph, assert_equivalent_random_graph
 
 pytestmark = pytest.mark.filterwarnings("error")
@@ -89,6 +90,52 @@ def test_multinomial():
 
     assert_equivalent_random_graph(model, reference_model)
     assert_equivalent_logp_graph(model, reference_model)
+
+
+def test_lkjcorr():
+    coords = {"batch": range(2), "a": range(3), "b": range(3)}
+    with Model(coords=coords) as model:
+        LKJCorr("x", eta=2.0, core_dims=("a", "b"), dims=("batch", "a", "b"))
+
+    # User-ordered dims go through the transpose paths of the transform and logp
+    with Model(coords=coords) as transposed_model:
+        LKJCorr("x", eta=2.0, core_dims=("a", "b"), dims=("a", "b", "batch"))
+
+    with Model(coords=coords) as reference_model:
+        regular_distributions.LKJCorr(
+            "x", n=reference_model.dim_lengths["a"], eta=2.0, dims=("batch", "a", "b")
+        )
+
+    assert_equivalent_random_graph(model, reference_model)
+
+    # The dims transform wraps the regular one through xtensor, so graphs differ: compare values
+    rng = np.random.default_rng(0)
+    point = {"x_cholesky_corr__": rng.normal(size=(2, 3))}
+    expected = reference_model.compile_logp()(point)
+    np.testing.assert_allclose(model.compile_logp()(point), expected)
+    np.testing.assert_allclose(transposed_model.compile_logp()(point), expected)
+    np.testing.assert_allclose(
+        transposed_model.initial_point()["x_cholesky_corr__"],
+        reference_model.initial_point()["x_cholesky_corr__"],
+    )
+
+    # The transform reads n from the value's shape, so resizing a clone's core dims works
+    resized_model = clone_model(model)
+    resized_model.set_dim("a", 4, coord_values=range(4))
+    resized_model.set_dim("b", 4, coord_values=range(4))
+    with Model() as resized_reference_model:
+        regular_distributions.LKJCorr("x", n=4, eta=2.0, shape=(2, 4, 4))
+    point = {"x_cholesky_corr__": rng.normal(size=(2, 6))}
+    np.testing.assert_allclose(
+        resized_model.compile_logp()(point), resized_reference_model.compile_logp()(point)
+    )
+
+
+def test_lkjcorr_unequal_core_dims():
+    with Model(coords={"a": range(3), "b": range(4)}):
+        x = LKJCorr("x", eta=2.0, core_dims=("a", "b"))
+    with pytest.raises(AssertionError, match="equal lengths"):
+        draw(x)
 
 
 def test_mvnormal():
