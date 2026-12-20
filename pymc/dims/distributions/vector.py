@@ -118,6 +118,51 @@ class Dirichlet(VectorDimDistribution):
         return super().dist([a], core_dims=core_dims, **kwargs)
 
 
+class Multinomial(VectorDimDistribution):
+    r"""Multinomial distribution.
+
+    Generalizes the binomial distribution: each of the n independent trials results
+    in exactly one of k possible outcomes, and x_i counts the trials with outcome i.
+
+    .. math::
+
+       f(x \mid n, p) = \frac{n!}{\prod_{i=1}^k x_i!} \prod_{i=1}^k p_i^{x_i}
+
+    ==========  ===========================================
+    Support     :math:`x \in \{0, 1, \ldots, n\}` such that
+                :math:`\sum x_i = n`
+    Mean        :math:`n p_i`
+    Variance    :math:`n p_i (1 - p_i)`
+    Covariance  :math:`-n p_i p_j` for :math:`i \ne j`
+    ==========  ===========================================
+
+    Parameters
+    ----------
+    n : xtensor_like of int
+        Total number of trials. Must not have the core dimension.
+    p : xtensor_like of float
+        Probability of each outcome. Must sum to 1 along the core dimension.
+        Unlike :class:`pymc.Multinomial`, `p` is not checked or rescaled.
+    core_dims : str
+        The core dimension of the distribution, which represents the outcomes.
+        The dimension must be present in `p`.
+    **kwargs
+        Other keyword arguments used to define the distribution.
+
+    Returns
+    -------
+    XTensorVariable
+        An xtensor variable representing the multinomial distribution.
+        The output keeps the core dimension, with counts summing to `n` along it.
+    """
+
+    xrv_op = ptxr.multinomial
+
+    @classmethod
+    def dist(cls, n, p, *, core_dims=None, **kwargs):
+        return super().dist([n, p], core_dims=core_dims, **kwargs)
+
+
 class MvNormal(VectorDimDistribution):
     """Multivariate Normal distribution.
 
