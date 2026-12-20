@@ -24,12 +24,15 @@ from pymc.sampling.base import Sampler, SampleRequest
 
 if TYPE_CHECKING:
     from pymc.model.core import Model
+    from pymc.monitors.base import Monitor
+    from pymc.progress_bar.progress import ProgressBarOptions
     from pymc.sampling.checkpoint import RunRecord
     from pymc.sampling.handle import RunHandle
     from pymc.sampling.spec import RunSpec
 
 __all__ = [
     "UnacceptedArgumentError",
+    "default_monitors",
     "make_request",
     "reject_unaccepted",
     "run_record",
@@ -56,7 +59,7 @@ _DEFAULTS: dict[str, Any] = {
     "sampler": None,
     "storage": None,
     "monitor": None,
-    "progressbar": False,
+    "progressbar": True,
 }
 
 
@@ -88,6 +91,21 @@ def reject_unaccepted(request: SampleRequest, sampler: Sampler) -> None:
         )
 
 
+def default_monitors(progressbar: bool | ProgressBarOptions) -> list[Monitor]:
+    """The monitors of a run that names none: a progress bar, unless ``progressbar`` is False.
+
+    A string, such as ``"combined"``, is the bar's display.
+    """
+    from pymc.monitors.progress_bar import ProgressBarMonitor
+
+    # TODO: in a non-interactive session, such as a batch job, a progress file instead of the bar
+    if progressbar is False:
+        return []
+    if progressbar is True:
+        return [ProgressBarMonitor()]
+    return [ProgressBarMonitor(display=progressbar)]
+
+
 def run_record(sampler: Sampler, spec: RunSpec) -> RunRecord:
     """What ``storage.begin`` stores once, for a resume."""
     from pymc.sampling.checkpoint import RunRecord
@@ -115,7 +133,9 @@ def run_request(model: Model, request: SampleRequest) -> RunHandle:
     """Set up and start a run; an inline run advances only while its result is waited for.
 
     The sampler is ``request.sampler``, or ``StepSampler()``; the storage is
-    ``request.storage``, or ``MemoryStorage()``; the monitors are ``request.monitor``.
+    ``request.storage``, or ``MemoryStorage()``; the monitors are ``request.monitor``, or
+    ``default_monitors(request.progressbar)``. ``progressbar`` only shapes the default monitors,
+    so it can't be given with ``monitor``.
     """
     from pymc.monitors.base import Monitor
     from pymc.monitors.group import MonitorGroup
@@ -129,6 +149,10 @@ def run_request(model: Model, request: SampleRequest) -> RunHandle:
     else:
         raise NotImplementedError("Samplers chosen by name come with the plugin registry (M5)")
     reject_unaccepted(request, sampler)
+    if request.monitor is not None and "progressbar" in request.given:
+        raise ValueError(
+            "progressbar only shapes the default monitors, so it can't be given with monitor="
+        )
     if request.chains is None:
         request = dataclasses.replace(request, chains=sampler.default_chains(request.cores))
     assert request.chains is not None
@@ -139,7 +163,7 @@ def run_request(model: Model, request: SampleRequest) -> RunHandle:
     storage = request.storage if request.storage is not None else MemoryStorage()
     storage.begin(spec, run_record(sampler, spec))
     if request.monitor is None:
-        monitor: Monitor = MonitorGroup(())
+        monitor: Monitor = MonitorGroup(default_monitors(request.progressbar))
     elif isinstance(request.monitor, Monitor):
         monitor = request.monitor
     else:

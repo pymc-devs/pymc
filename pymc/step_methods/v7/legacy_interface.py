@@ -25,7 +25,7 @@ import copy
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
@@ -61,6 +61,8 @@ ARVIZ_NAMES = {
     "tree_size": "n_steps",
 }
 _DROPPED = ("tune", "in_warmup")  # phases say which draws are warmup
+# A stat that a legacy step's progress bar shows under another name: Metropolis's accept
+_PROGRESSBAR_NAMES = {"accept_rate": "accept"}
 
 
 class LegacyParams(Param):
@@ -116,6 +118,16 @@ class LegacyTuning(Adapter[bool, None, bool]):
         return False
 
 
+def _shown(method: Any) -> set[str]:
+    """The stats a legacy step method's progress bar shows in ``pm.sample``.
+
+    A legacy step names them in the fields of its ``_progressbar_config``; steps without
+    columns, such as ``BinaryMetropolis``, show none.
+    """
+    _, fields = method._progressbar_config(1)
+    return {_PROGRESSBAR_NAMES.get(field, field) for field in fields}
+
+
 def _check_not_population(step: Any) -> None:
     from pymc.step_methods.legacy.arraystep import PopulationArrayStepShared
     from pymc.step_methods.legacy.compound import flatten_steps
@@ -138,6 +150,9 @@ class LegacyStep(Step[LegacyState, LegacyBundle, LegacyParams, LegacySignals]):
 
     Stats are merged as ``pm.sample`` merges a compound step's: a stat that one block declares
     keeps its name, and one that several blocks declare gets a last axis, one entry per block.
+    The stats that a block's own progress bar shows in ``pm.sample``, such as NUTS's divergences,
+    step size and tree size, are sent to the run's monitors: each progress event carries their
+    latest values, as ``pm.sample``'s bar shows them.
     """
 
     State, Bundle, Params, Signals = LegacyState, LegacyBundle, LegacyParams, LegacySignals
@@ -179,12 +194,15 @@ class LegacyStep(Step[LegacyState, LegacyBundle, LegacyParams, LegacySignals]):
 
     def _set_stats(self) -> None:
         """Merge the legacy object's stats; see the class docstring."""
+        from pymc.step_methods.legacy.compound import flatten_steps
+
         self._samplers: list[dict[str, Any]] = list(self.step.stats_dtypes)
         self._blocks: dict[str, list[int]] = {}  # stat → the blocks that declare it
         for i, sampler in enumerate(self._samplers):
             for name in sampler:
                 if name not in _DROPPED:
                     self._blocks.setdefault(name, []).append(i)
+        shown = set().union(*(_shown(method) for method in flatten_steps(self.step)))
         stats = {}
         for name, blocks in self._blocks.items():
             if name == "warning":
@@ -192,7 +210,8 @@ class LegacyStep(Step[LegacyState, LegacyBundle, LegacyParams, LegacySignals]):
                 continue
             dtype = np.result_type(*(np.dtype(self._samplers[i][name]) for i in blocks))
             shape = () if len(blocks) == 1 else (len(blocks),)
-            stats[name] = Stat(dtype, shape, arviz_name=ARVIZ_NAMES.get(name))
+            monitor: Literal["last"] | None = "last" if name in shown else None
+            stats[name] = Stat(dtype, shape, arviz_name=ARVIZ_NAMES.get(name), monitor=monitor)
         self.stats = stats
 
     @property

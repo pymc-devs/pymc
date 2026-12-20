@@ -78,6 +78,7 @@ jobs:
             tests/sampling/test_recorder.py
             tests/storage/test_memory.py
             tests/monitors/test_group.py
+            tests/monitors/test_progress_bar.py
             tests/comm/test_identity.py
             tests/initial_point/test_root.py
             tests/step_methods/test_legacy_paths.py

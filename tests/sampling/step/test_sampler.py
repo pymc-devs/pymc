@@ -23,7 +23,12 @@ import pymc as pm
 from pymc.initial_point.root import SupportPoint
 from pymc.sampling.base import Sampler
 from pymc.sampling.codec import decode_value
-from pymc.sampling.run import UnacceptedArgumentError, make_request, run_request
+from pymc.sampling.run import (
+    UnacceptedArgumentError,
+    default_monitors,
+    make_request,
+    run_request,
+)
 from pymc.sampling.runners.inline import InlineRunner
 from pymc.sampling.spec import SamplerCapabilities
 from pymc.sampling.step.sampler import CoverageError, StepSampler, decode_record
@@ -80,6 +85,25 @@ def test_runs_and_reports_in_order(model):
     later = []
     handle.add_done_callback(later.append)
     assert later == [handle]
+
+
+def test_a_run_draws_a_progress_bar_unless_progressbar_is_false(model, capsys):
+    start(model).result()
+    assert "Draw" in capsys.readouterr().out
+    start(model, progressbar=False).result()
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize(
+    "progressbar, displays", [(True, ["split+stats"]), ("combined", ["combined"]), (False, [])]
+)
+def test_progressbar_chooses_the_default_monitors(progressbar, displays):
+    assert [monitor.display for monitor in default_monitors(progressbar)] == displays
+
+
+def test_progressbar_with_a_monitor_raises(model):
+    with pytest.raises(ValueError, match="progressbar only shapes the default monitors"):
+        start(model, monitor=RecordingMonitor(), progressbar=False)
 
 
 def test_chains_do_not_depend_on_each_other(model):

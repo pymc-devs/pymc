@@ -24,6 +24,7 @@ from pymc.sampling.run import make_request, run_request
 from pymc.sampling.step.sampler import CoverageError, StepSampler
 from pymc.step_methods import CauchyProposal, LaplaceProposal, PoissonProposal, UniformProposal
 from pymc.step_methods.v7.legacy_interface import LegacyParams, LegacyStep, LegacyTuning
+from pymc.testing.conformance import RecordingMonitor
 
 # Wall-clock stats and attributes differ between any two runs
 TIMING_STATS = {"process_time_diff", "perf_counter_diff", "perf_counter_start"}
@@ -159,6 +160,25 @@ def test_stats_of_a_compound():
     assert step.stats["model_logp"].arviz_name == "lp"
     assert step.stats["warning"].warning
     assert "tune" not in step.stats
+    # The stats NUTS's and Metropolis's progress bars show go to the monitors
+    monitored = {name: stat.monitor for name, stat in step.stats.items() if stat.monitor}
+    assert monitored == dict.fromkeys(
+        ["accept", "scaling", "divergences", "step_size", "tree_size"], "last"
+    )
+
+
+def test_monitors_get_the_stats_pm_samples_bar_shows():
+    """The default NUTS's divergences, step size and tree size, as of the chain's last draw."""
+    monitor = RecordingMonitor()
+    request = make_request(draws=10, tune=10, chains=1, random_seed=1, monitor=monitor)
+    tree = run_request(continuous(), request).result()
+    last = [event for kind, event in monitor.events if kind == "progress"][-1]
+    draw = tree["sample_stats"].isel(chain=0, draw=-1)
+    assert {name: value.item() for name, value in last.stats.items()} == {
+        "divergences": draw["divergences"].item(),
+        "step_size": draw["step_size"].item(),
+        "tree_size": draw["n_steps"].item(),  # pm.sample's name for it
+    }
 
 
 def test_assign_reads_the_defaults_from_the_classes():
