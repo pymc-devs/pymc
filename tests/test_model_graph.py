@@ -26,6 +26,7 @@ from pytensor.tensor.variable import TensorConstant
 import pymc as pm
 
 from pymc.exceptions import ImputationWarning
+from pymc.model.transform.optimization import freeze_dims_and_data
 from pymc.model_graph import (
     DimInfo,
     ModelGraph,
@@ -698,3 +699,34 @@ def test_model_to_mermaid_with_variable_with_space():
     %% Plates:
     """)
     assert model_to_mermaid(variable_with_space) == expected_mermaid_string.strip()
+
+
+def test_plates_do_not_draw_variables() -> None:
+    with pm.Model(coords={"group": range(3)}) as model:
+        data = pm.Data("data", np.zeros((5, 3)))
+        flat = pm.Flat("flat", dims="group")
+        pm.Deterministic("mu", data + flat)
+
+    plate_var_names = {
+        plate.dim_info: {node.var.name for node in plate.variables}
+        for plate in ModelGraph(model).get_plates()
+    }
+    assert plate_var_names == {
+        DimInfo(names=("group",), lengths=(3,)): {"flat"},
+        DimInfo(names=(None, None), lengths=(5, 3)): {"data", "mu"},
+    }
+
+
+def test_plates_of_frozen_model() -> None:
+    with pm.Model(coords={"group": range(3)}) as model:
+        pm.Normal("x", dims="group")
+
+    frozen_model = freeze_dims_and_data(model)
+    assert isinstance(frozen_model.dim_lengths["group"], TensorConstant)
+
+    assert ModelGraph(frozen_model).get_plates() == [
+        Plate(
+            dim_info=DimInfo(names=("group",), lengths=(3,)),
+            variables=[NodeInfo(var=frozen_model["x"], node_type=NodeType.FREE_RV)],
+        ),
+    ]
