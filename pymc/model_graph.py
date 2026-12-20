@@ -25,6 +25,7 @@ from pytensor.compile import SharedVariable
 from pytensor.graph.basic import Constant, Variable
 from pytensor.graph.traversal import ancestors, walk
 from pytensor.tensor.shape import Shape
+from pytensor.tensor.variable import TensorVariable
 
 from pymc.model.core import modelcontext
 from pymc.pytensorf import _cheap_eval_mode, resolve_shapes
@@ -341,12 +342,12 @@ class ModelGraph:
         plot_names = self.vars_to_plot(var_names)
 
         var_dim_names: dict[str, tuple[str | None, ...]] = {}
-        var_lengths: dict[str, list[int | Variable]] = {}
+        var_lengths: dict[str, list[int | TensorVariable]] = {}
         for var_name in plot_names:
             model_var = self.model[var_name]
             dim_names = tuple(named_vars_to_dims.get(var_name, (None,) * model_var.type.ndim))
 
-            lengths: list[int | Variable] = []
+            lengths: list[int | TensorVariable] = []
             for axis, (dim_name, static_length) in enumerate(
                 zip(dim_names, model_var.type.shape, strict=True)
             ):
@@ -366,8 +367,8 @@ class ModelGraph:
             for length in lengths
             if isinstance(length, Variable)
         )
-        evaluated_lengths: dict[Variable, int] = {}
-        lengths_to_compile: list[Variable] = []
+        evaluated_lengths: dict[TensorVariable, int] = {}
+        lengths_to_compile: list[TensorVariable] = []
         for length in symbolic_lengths:
             if isinstance(length, SharedVariable):
                 evaluated_lengths[length] = int(length.get_value(borrow=True))
