@@ -27,11 +27,9 @@ from pytensor.tensor import (
     TensorConstant,
     TensorVariable,
     gammaln,
-    get_underlying_scalar_constant_value,
     sigmoid,
 )
 from pytensor.tensor.elemwise import DimShuffle
-from pytensor.tensor.exceptions import NotScalarConstantError
 from pytensor.tensor.linalg import eigh, solve_triangular
 from pytensor.tensor.linalg import inv as matrix_inverse
 from pytensor.tensor.random import chisquare
@@ -1503,7 +1501,7 @@ class LKJCorrRV(SymbolicRandomVariable):
         P0 = P0[..., 0, 1].set(r12)
         P0 = P0[..., 1, 1].set(pt.sqrt(1.0 - r12**2))
 
-        def step(mp1, beta, P, prev_rng):
+        def step(mp1, beta, P, prev_rng, *size):
             beta_next = beta - 0.5
 
             middle_rng, y = pt.random.beta(
@@ -1534,6 +1532,8 @@ class LKJCorrRV(SymbolicRandomVariable):
             fn=step,
             sequences=[pt.arange(2, n)],
             outputs_info=[beta0, P0, next_rng],
+            # Strict scan rejects shared variables (e.g. dim lengths) reached through a closure
+            non_sequences=[*size],
             strict=True,
             return_updates=False,
         )
@@ -1631,12 +1631,6 @@ class LKJCorr(BoundedContinuous):
         -------
         TensorVariable
         """
-        # n has to be a constant, otherwise the shape of the RV would not be fixed between draws.
-        try:
-            n = int(get_underlying_scalar_constant_value(n))
-        except NotScalarConstantError:
-            raise NotImplementedError("logp only implemented for constant `n`")
-
         log_diag = pt.diagonal(value, axis1=-2, axis2=-1).log()
         # The Cholesky-to-correlation Jacobian contributes n - i for one-based i.
         exponents = 2 * eta - 2 + n - pt.arange(1, n + 1)
