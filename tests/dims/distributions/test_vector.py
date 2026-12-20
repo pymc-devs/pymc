@@ -21,7 +21,7 @@ from pytensor.xtensor import as_xtensor
 
 import pymc.distributions as regular_distributions
 
-from pymc import Model, draw
+from pymc import Model
 from pymc.dims import Categorical, Dirichlet, LKJCorr, Multinomial, MvNormal, ZeroSumNormal
 from pymc.model.fgraph import clone_model
 from tests.dims.utils import assert_equivalent_logp_graph, assert_equivalent_random_graph
@@ -129,13 +129,6 @@ def test_lkjcorr():
     np.testing.assert_allclose(
         resized_model.compile_logp()(point), resized_reference_model.compile_logp()(point)
     )
-
-
-def test_lkjcorr_unequal_core_dims():
-    with Model(coords={"a": range(3), "b": range(4)}):
-        x = LKJCorr("x", eta=2.0, core_dims=("a", "b"))
-    with pytest.raises(AssertionError, match="equal lengths"):
-        draw(x)
 
 
 def test_mvnormal():

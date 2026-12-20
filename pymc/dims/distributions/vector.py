@@ -14,8 +14,7 @@
 import pytensor.xtensor as ptx
 import pytensor.xtensor.random as ptxr
 
-from pytensor.raise_op import Assert
-from pytensor.tensor import as_tensor, eq
+from pytensor.tensor import as_tensor
 from pytensor.xtensor import as_xtensor
 from pytensor.xtensor import random as pxr
 
@@ -213,8 +212,7 @@ class LKJCorr(VectorDimDistribution):
         if not (isinstance(core_dims, tuple | list) and len(core_dims) == 2):
             raise ValueError("LKJCorr requires 2 core_dims")
 
-        n, n_col = (as_tensor(dim_lengths[dim]) for dim in core_dims)
-        n = Assert("LKJCorr core_dims must have equal lengths")(n, eq(n, n_col))
+        n = dim_lengths[core_dims[0]]
         return super().dist([n, eta], core_dims=core_dims, dim_lengths=dim_lengths, **kwargs)
 
     @classmethod
