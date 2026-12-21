@@ -37,7 +37,7 @@ from pytensor.graph.basic import (
 from pytensor.graph.fg import FunctionGraph, Output
 from pytensor.graph.op import HasInnerGraph
 from pytensor.graph.replace import clone_replace
-from pytensor.graph.rewriting.basic import graph_rewriter
+from pytensor.graph.rewriting.basic import graph_rewriter, in2out
 from pytensor.graph.traversal import explicit_graph_inputs, graph_inputs, walk
 from pytensor.scalar.basic import Cast
 from pytensor.scan.op import Scan
@@ -46,7 +46,7 @@ from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.random.op import RandomVariable, RNGConsumerOp
 from pytensor.tensor.random.type import RandomType
 from pytensor.tensor.random.variable import RandomGeneratorSharedVariable
-from pytensor.tensor.rewriting.basic import topo_unconditional_constant_folding
+from pytensor.tensor.rewriting.basic import local_alloc_unary, topo_unconditional_constant_folding
 from pytensor.tensor.rewriting.shape import ShapeFeature
 from pytensor.tensor.sharedvar import SharedVariable
 from pytensor.tensor.subtensor import AdvancedIncSubtensor
@@ -1111,11 +1111,16 @@ def pregrad_inner_graphs(fgraph):
 
 
 def rewrite_pregrad(graph):
-    """Apply simplifying or stabilizing rewrites to graph that are safe to use pre-grad."""
+    """Simplify and stabilize a graph before differentiation, including parameter checks."""
     return rewrite_graph(
         graph,
-        include=("canonicalize", "stabilize"),
+        # Keep assertions in the original expression for callers using plain PyTensor.
+        clone=True,
+        include=("canonicalize", "stabilize", _check_parameter_rewrite()),
         exclude=("local_view_op",),
+        # Move unary ops inside resized distributions before stabilization. Otherwise
+        # Alloc can hide inverse pairs until specialization, after differentiation.
+        extra_rewrites=[(in2out(local_alloc_unary), 0.9)],
         custom_rewrite=pregrad_inner_graphs,
     )
 

@@ -161,7 +161,6 @@ def test_logccdf_fallback_parameter_check(size):
         var.owner for var in ancestors([logsf]) if isinstance(var.owner_op, CheckParameterValue)
     ]
     assert len(checks) == 1
-    assert checks[0].inputs[0].owner_op == pt.log1mexp
 
     fn = pm.compile([lower], [logcdf(rv, 0.5), logsf])
     shape = () if size is None else (size,)

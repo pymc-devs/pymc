@@ -302,8 +302,6 @@ def logcdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variabl
         if warn_rvs:
             _warn_rvs_in_inferred_graph([expr])
 
-    # Guard both infinite endpoints after dispatch so the logccdf fallback
-    # can still see the raw CDF and its parameter check.
     if rv.type.numpy_dtype.kind == "f":
         expr = pt.switch(pt.isinf(value), pt.switch(value > 0, 0.0, -np.inf), expr)
     return expr

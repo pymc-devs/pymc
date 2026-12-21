@@ -470,10 +470,11 @@ class TestMatchesScipy:
             lambda q, lam: st.expon.ppf(q, loc=0, scale=1 / lam),
         )
 
-    def test_exponential_logccdf(self):
-        """Cancel the two log complements before differentiation."""
+    @pytest.mark.parametrize("size", [None, 3])
+    def test_exponential_logccdf(self, size):
+        """Cancel the two log complements before differentiation, even across a resize."""
         value, log_scale = pt.scalars("value", "log_scale")
-        rv = pm.Exponential.dist(scale=pt.exp(log_scale))
+        rv = pm.Exponential.dist(scale=pt.exp(log_scale), size=size)
         logccdf = rewrite_pregrad(pm.logccdf(rv, value))
         assert not any(v.owner_op == pt.log1mexp for v in ancestors([logccdf]))
 
@@ -482,9 +483,10 @@ class TestMatchesScipy:
         scale = 2.0
         for x in [-np.inf, -1.0, 0.0, 1.0, 2000.0, np.inf]:
             actual, gradient = logccdf_fn(x, floatX(np.log(scale)))
+            assert actual.shape == (() if size is None else (size,))
             npt.assert_allclose(actual, st.expon.logsf(x, scale=scale))
             if np.isfinite(x):
-                npt.assert_allclose(gradient, max(x, 0) / scale)
+                npt.assert_allclose(gradient, actual.size * max(x, 0) / scale)
 
     def test_laplace(self):
         check_logp(
