@@ -932,6 +932,15 @@ def resolve_backend_compile_kwargs(backend: str | None, compile_kwargs: dict | N
     return compile_kwargs
 
 
+def _check_parameter_rewrite():
+    from pymc.model.core import BaseModel
+
+    model = BaseModel.get_context(error_if_none=False)
+    if model is not None and not model.check_bounds:
+        return "local_remove_check_parameter"
+    return "local_check_parameter_to_nan_switch"
+
+
 @overload
 def compile(
     inputs,
@@ -988,17 +997,14 @@ def compile(
     random_make_inplace
         Ensures that compiled functions containing random variables will produce new
         samples on each call.
-    local_check_parameter_to_ninf_switch
-        Replaces CheckParameterValue assertions is logp expressions with Switches
-        that return -inf in place of the assert.
+    local_check_parameter_to_nan_switch
+        Return NaN for invalid distribution parameters. Values outside
+        the support of a valid distribution still have log probability -inf.
 
     Optional rewrites
     -----------------
     local_remove_check_parameter
-        Replaces CheckParameterValue assertions is logp expressions. This is used
-        as an alteranative to the default local_check_parameter_to_ninf_switch whenenver
-        this function is called within a model context and the model `check_bounds` flag
-        is set to False.
+        Remove parameter checks when the current model has ``check_bounds=False``.
     """
     # Create an update mapping of RandomVariable's RNG so that it is automatically
     # updated after every function call
@@ -1015,20 +1021,8 @@ def compile(
         rngs = cast(list[SharedVariable], list(rng_updates))
         reseed_rngs(rngs, random_seed)
 
-    # If called inside a model context, see if check_bounds flag is set to False
-    try:
-        from pymc.model import modelcontext
-
-        model = modelcontext(None)
-        check_bounds = model.check_bounds
-    except TypeError:
-        check_bounds = True
-    check_parameter_opt = (
-        "local_check_parameter_to_ninf_switch" if check_bounds else "local_remove_check_parameter"
-    )
-
     mode = get_mode(mode)
-    opt_qry = mode.provided_optimizer.including("random_make_inplace", check_parameter_opt)
+    opt_qry = mode.provided_optimizer.including("random_make_inplace", _check_parameter_rewrite())
     mode = Mode(linker=mode.linker, optimizer=opt_qry)
     pytensor_function = pytensor.function(
         inputs,

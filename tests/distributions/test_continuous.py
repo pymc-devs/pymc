@@ -23,7 +23,7 @@ import scipy.special as sp
 import scipy.stats as st
 
 from pytensor.compile.mode import Mode
-from pytensor.graph.basic import equal_computations
+from pytensor.graph.traversal import ancestors
 
 import pymc as pm
 
@@ -471,44 +471,20 @@ class TestMatchesScipy:
         )
 
     def test_exponential_logccdf(self):
-        """Check that the fallback cancels both log complements before differentiation.
-
-        Below the support the log survival is zero. On the support it is
-        ``-value / scale``, with the real-domain guard from the cancellation.
-        Canonicalization writes the reciprocal as a power and combines the
-        three factors into one multiplication.
-
-        Check that the far-tail gradient stays finite. At infinite observations,
-        check only the log survival value.
-        """
+        """Cancel the two log complements before differentiation."""
         value, log_scale = pt.scalars("value", "log_scale")
-        scale = pt.exp(log_scale)
-        logccdf = rewrite_pregrad(pm.logccdf(pm.Exponential.dist(scale=scale), value))
-        minus_one = floatX(-1.0)
-        zero = floatX(0.0)
-        logsf_in_support = pt.mul(minus_one, scale**minus_one, value)
-        expected = pt.switch(
-            value < zero,
-            zero,
-            pt.switch(
-                logsf_in_support <= zero,
-                logsf_in_support,
-                floatX(np.nan),
-            ),
-        )
-        expected = pt.switch(pt.isinf(value), pt.switch(value > 0, -np.inf, 0.0), expected)
-        assert equal_computations([logccdf], [expected])
+        rv = pm.Exponential.dist(scale=pt.exp(log_scale))
+        logccdf = rewrite_pregrad(pm.logccdf(rv, value))
+        assert not any(v.owner_op == pt.log1mexp for v in ancestors([logccdf]))
 
-        dlogccdf = pt.grad(logccdf, log_scale)
+        dlogccdf = pt.grad(logccdf.sum(), log_scale)
         logccdf_fn = pm.compile([value, log_scale], [logccdf, dlogccdf])
-
-        scale_value = 2.0
-        log_scale_value = floatX(np.log(scale_value))
+        scale = 2.0
         for x in [-np.inf, -1.0, 0.0, 1.0, 2000.0, np.inf]:
-            actual, gradient = logccdf_fn(x, log_scale_value)
-            npt.assert_allclose(actual, st.expon.logsf(x, scale=scale_value))
+            actual, gradient = logccdf_fn(x, floatX(np.log(scale)))
+            npt.assert_allclose(actual, st.expon.logsf(x, scale=scale))
             if np.isfinite(x):
-                npt.assert_allclose(gradient, max(x, 0) / scale_value)
+                npt.assert_allclose(gradient, max(x, 0) / scale)
 
     def test_laplace(self):
         check_logp(
@@ -1092,7 +1068,7 @@ class TestMatchesScipy:
         fn = pm.compile([sigma], [logp, pt.grad(logp, sigma)])
         _, grad = fn(1.0)
         npt.assert_allclose(grad, 2.25 + st.norm.pdf(1) / st.norm.cdf(1), rtol=1e-6)
-        assert fn(-1.0)[0] == -np.inf
+        assert np.isnan(fn(-1.0)[0])
 
     def test_truncated_normal(self):
         def scipy_logp(value, mu, sigma, lower, upper):

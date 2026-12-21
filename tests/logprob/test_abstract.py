@@ -153,9 +153,9 @@ def test_logccdf_fallback():
 
 @pytest.mark.parametrize("size", [None, 3])
 def test_logccdf_fallback_parameter_check(size):
-    # The fallback keeps a single parameter check on the log survival, even after resizing.
     lower = pt.scalar("lower")
-    logsf = logccdf(pm.Uniform.dist(lower, 1, size=size), 0.5)
+    rv = pm.Uniform.dist(lower, 1, size=size)
+    logsf = logccdf(rv, 0.5)
 
     checks = [
         var.owner for var in ancestors([logsf]) if isinstance(var.owner_op, CheckParameterValue)
@@ -163,12 +163,13 @@ def test_logccdf_fallback_parameter_check(size):
     assert len(checks) == 1
     assert checks[0].inputs[0].owner_op == pt.log1mexp
 
-    fn = pm.compile([lower], logsf)
+    fn = pm.compile([lower], [logcdf(rv, 0.5), logsf])
     shape = () if size is None else (size,)
-
-    np.testing.assert_allclose(fn(0.0), np.full(shape, np.log(0.5)))
-    # This documents pm.compile's current -inf convention for invalid parameters.
-    np.testing.assert_equal(fn(2.0), np.full(shape, -np.inf))
+    np.testing.assert_allclose(fn(0.0), np.full((2, *shape), np.log(0.5)))
+    np.testing.assert_equal(fn(2.0), np.full((2, *shape), np.nan))
+    cdf, sf = fn(0.75)
+    np.testing.assert_equal(cdf, np.full(shape, -np.inf))
+    np.testing.assert_equal(sf, np.zeros(shape))
 
     with pytest.raises(ParameterValueError, match="lower <= upper"):
         logsf.eval({lower: 2.0})

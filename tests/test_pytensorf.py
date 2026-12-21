@@ -305,18 +305,18 @@ class TestCompile:
 
         m.check_bounds = True
         with m:
-            assert np.all(compile([], bound)() == -np.inf)
+            assert np.isnan(compile([], bound)()).all()
 
-    def test_check_parameters_can_be_replaced_by_ninf(self):
+    def test_check_parameters_can_be_replaced_by_nan(self):
         expr = pt.vector("expr", shape=(3,))
         cond = pt.ge(expr, 0)
 
-        final_expr = check_parameters(expr, cond, can_be_replaced_by_ninf=True)
+        final_expr = check_parameters(expr, cond, can_be_replaced_by_nan=True)
         fn = compile([expr], final_expr)
         np.testing.assert_array_equal(fn(expr=[1, 2, 3]), [1, 2, 3])
-        np.testing.assert_array_equal(fn(expr=[-1, 2, 3]), [-np.inf, -np.inf, -np.inf])
+        assert np.isnan(fn(expr=[-1, 2, 3])).all()
 
-        final_expr = check_parameters(expr, cond, msg="test", can_be_replaced_by_ninf=False)
+        final_expr = check_parameters(expr, cond, msg="test", can_be_replaced_by_nan=False)
         fn = compile([expr], final_expr)
         np.testing.assert_array_equal(fn(expr=[1, 2, 3]), [1, 2, 3])
         with pytest.raises(ParameterValueError, match="test"):

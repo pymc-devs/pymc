@@ -45,7 +45,7 @@ from pymc.initial_point import make_initial_point_fn
 from pymc.logprob.basic import icdf, logccdf, logcdf, logp, transformed_conditional_logp
 from pymc.logprob.utils import (
     ParameterValueError,
-    local_check_parameter_to_ninf_switch,
+    local_check_parameter_to_nan_switch,
 )
 from pymc.model.core import Model
 from pymc.model.fgraph import ModelVar, fgraph_from_model
@@ -61,7 +61,7 @@ fast_unstable_sampling_mode = (
     .excluding("canonicalize", "specialize")
     # Include necessary rewrites for proper logp handling
     .including("remove_TransformedVariables")
-    .register((in2out(local_check_parameter_to_ninf_switch), -1))
+    .register((in2out(local_check_parameter_to_nan_switch), -1))
 )
 
 
@@ -436,7 +436,7 @@ def check_logcdf(
         Edges are excluded by default, but can be artificially included by
         creating a domain with repeated values (e.g., `Domain([0, 0, .5, 1, 1]`)
         Can be skipped via skip_paramdomain_inside_edge_test
-        2. Test PyMC logcdf method returns -inf for invalid parameter values
+        2. Test PyMC logcdf method raises ParameterValueError for invalid parameter values
         outside the supported edges. Can be skipped via skip_paramdomain_outside_edge_test
         3. Test PyMC logcdf method returns -inf and 0 for values below and
         above the supported edge, respectively, when using valid parameters.
@@ -465,7 +465,7 @@ def check_logcdf(
         match for valid values and parameters inside the respective domain edges
     skip_paramdomain_outside_edge_test : Bool
         Whether to run test 2., which checks that pymc distribution logcdf
-        returns -inf for invalid parameter values outside the supported domain edge
+        raises ParameterValueError for invalid parameters outside the supported domain edge
 
     """
     import pytest
@@ -553,7 +553,7 @@ def check_logccdf(
         Edges are excluded by default, but can be artificially included by
         creating a domain with repeated values (e.g., `Domain([0, 0, .5, 1, 1]`)
         Can be skipped via skip_paramdomain_inside_edge_test
-        2. Test PyMC logccdf method returns -inf for invalid parameter values
+        2. Test PyMC logccdf method raises ParameterValueError for invalid parameter values
         outside the supported edges. Can be skipped via skip_paramdomain_outside_edge_test
         3. Test PyMC logccdf method returns 0 for values below the supported
         lower edge (S(t) = 1 when t is below support) and -inf for values above
@@ -581,7 +581,7 @@ def check_logccdf(
         match for valid values and parameters inside the respective domain edges
     skip_paramdomain_outside_edge_test : Bool
         Whether to run test 2., which checks that pymc distribution logccdf
-        returns -inf for invalid parameter values outside the supported domain edge
+        raises ParameterValueError for invalid parameters outside the supported domain edge
 
     """
     import pytest

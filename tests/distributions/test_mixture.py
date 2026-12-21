@@ -26,6 +26,7 @@ from pytensor.tensor.random.op import RandomVariable
 from scipy.special import logsumexp
 
 from pymc.distributions import (
+    Bernoulli,
     Beta,
     Categorical,
     DiracDelta,
@@ -58,11 +59,11 @@ from pymc.distributions import (
 from pymc.distributions.mixture import MixtureTransformWarning, _Hurdle
 from pymc.distributions.shape_utils import change_dist_size, to_tuple
 from pymc.distributions.transforms import _default_transform
-from pymc.logprob.basic import logp
+from pymc.logprob.basic import logccdf, logcdf, logp
 from pymc.logprob.transforms import IntervalTransform, LogTransform, SimplexTransform
 from pymc.math import expand_packed_triangular
 from pymc.model import Model
-from pymc.pytensorf import floatX
+from pymc.pytensorf import compile, floatX
 from pymc.sampling.forward import (
     draw,
     sample_posterior_predictive,
@@ -113,6 +114,21 @@ def generate_poisson_mixture_data(w, mu, size=1000):
 
 
 class TestMixture:
+    @pytest.mark.parametrize("batched", [False, True])
+    def test_invalid_component_parameter(self, batched):
+        p = pt.scalar("p")
+        if batched:
+            components = Bernoulli.dist(p=pt.stack([p, 0.5]))
+        else:
+            components = [Bernoulli.dist(p=p), Bernoulli.dist(p=0.5)]
+        rv = Mixture.dist(w=[0.5, 0.5], comp_dists=components)
+        fn = compile([p], [logp(rv, 1), logcdf(rv, 0), logccdf(rv, 0)])
+        # Invalid p used to drop one component in a list and both in a batch.
+        assert np.isnan(fn(1.5)).all()
+        assert_allclose(fn(0.5), np.log([0.5, 0.5, 0.5]))
+        # A valid zero mass contributes zero to the mixture probability.
+        assert_allclose(fn(0.0), np.log([0.25, 0.75, 0.25]))
+
     def get_random_state(self):
         return np.random.RandomState(20160911)
 

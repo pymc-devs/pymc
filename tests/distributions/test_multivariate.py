@@ -235,7 +235,7 @@ def get_lkj_cases():
     return [
         (tri, 1, 3, -1.9329848677707377),
         (tri, 3, 3, -8.188414960713178),
-        (tri, 0, 3, -np.inf),
+        (tri, 0, 3, np.nan),
         (np.array([1.1, 0.0, -0.7]), 1, 3, -np.inf),
         (np.array([0.7, 0.0, -1.1]), 1, 3, -np.inf),
     ]
@@ -1681,8 +1681,10 @@ class TestZeroSumNormal:
             draws = pm.draw(dist, random_seed=1)
             assert draws.dtype == "float32"
             assert np.isfinite(pm.logp(dist, draws).eval()).all()
-            with pytest.raises(ParameterValueError):
-                pm.logp(dist, draws + np.float32(1e-2)).eval()
+            draws[0] += np.float32(1e-2)
+            logp = pm.logp(dist, draws).eval()
+            assert np.isneginf(logp[0])
+            assert np.isfinite(logp[1:]).all()
 
     @pytest.mark.parametrize(
         "error, match, shape, support_shape, n_zerosum_axes",
