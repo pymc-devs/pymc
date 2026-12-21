@@ -451,6 +451,34 @@ class TestMatchesScipy:
             {"a": Rplusbig, "b": Rplusbig},
         )
 
+    @pytest.mark.parametrize(
+        "dist, param, kwargs",
+        [
+            (pm.Exponential, "scale", {}),
+            (pm.Exponential, "lam", {}),
+            (pm.Gamma, "beta", {"alpha": 2}),
+            (pm.TruncatedNormal, "sigma", {"lower": 0.0, "upper": 2.0}),
+        ],
+        ids=["scale", "rate", "gamma", "truncated_normal"],
+    )
+    def test_positive_scale_or_rate(self, dist, param, kwargs):
+        scale = pt.scalar(param)
+        rv = dist.dist(**kwargs, **{param: scale})
+        fn = pm.compile([scale], [logp(rv, 1.0), logcdf(rv, 1.0), pm.logccdf(rv, 1.0)])
+        quantile = pm.compile([scale], icdf(rv, 0.5))
+        assert np.isfinite(fn(1.0)).all()
+        assert np.isfinite(quantile(1.0))
+        for invalid in [0.0, -1.0]:
+            assert np.isnan(fn(invalid)).all()
+            with pytest.raises(ParameterValueError):
+                quantile(invalid)
+
+    def test_rice_zero_shape(self):
+        sigma = pt.scalar("sigma")
+        fn = pm.compile([sigma], logp(pm.Rice.dist(b=0.0, sigma=sigma), 1.0))
+        npt.assert_allclose(fn(1.0), -0.5)
+        assert np.isnan(fn(0.0))
+
     def test_exponential(self):
         check_logp(
             pm.Exponential,
@@ -680,6 +708,21 @@ class TestMatchesScipy:
         check_icdf(
             pm.HalfCauchy, {"beta": Rplusbig}, lambda q, beta: st.halfcauchy.ppf(q, scale=beta)
         )
+
+    @pytest.mark.parametrize("link", [pt.exp, pt.sigmoid], ids=["exp", "sigmoid"])
+    def test_gamma_log_rate_underflow(self, link):
+        # Both links have log(rate) ≈ x in the far left tail. For alpha=2 and
+        # y=1, logp = 2 * log(rate) - rate, even when rate rounds to zero.
+        with pm.Model() as model:
+            x = pm.Flat("x")
+            pm.Gamma("y", alpha=2, beta=link(x), observed=pm.Data("obs", 1.0))
+
+        logp = model.compile_logp()
+        dlogp = model.compile_dlogp()
+        point = {"x": -1000.0}
+        npt.assert_allclose(logp(point), -2000.0)
+        npt.assert_allclose(dlogp(point), [2.0])
+        assert np.isnan(logp({"x": -np.inf}))
 
     def test_gamma_logp(self):
         check_logp(

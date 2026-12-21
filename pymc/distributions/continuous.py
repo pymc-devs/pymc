@@ -739,16 +739,13 @@ class TruncatedNormal(BoundedContinuous):
             logp = pt.switch(value > upper, -np.inf, logp)
 
         if is_lower_bounded and is_upper_bounded:
-            logp = check_parameters(
+            return check_parameters(
                 logp,
+                sigma > 0,
                 pt.le(lower, upper),
-                msg="lower_bound <= upper_bound",
+                msg="sigma > 0, lower_bound <= upper_bound",
             )
-        elif is_lower_bounded or is_upper_bounded:
-            # Both terms can become -inf for an invalid scale. Check the difference.
-            logp = check_parameters(logp, sigma > 0, msg="sigma > 0")
-
-        return logp
+        return check_parameters(logp, sigma > 0, msg="sigma > 0")
 
     def logcdf(value, mu, sigma, lower, upper):
         logcdf = log_diff_normal_cdf(mu, sigma, value, lower) - log_diff_normal_cdf(
@@ -764,13 +761,13 @@ class TruncatedNormal(BoundedContinuous):
             logcdf = pt.switch(value < upper, logcdf, 0.0)
 
         if is_lower_bounded and is_upper_bounded:
-            logcdf = check_parameters(
+            return check_parameters(
                 logcdf,
+                sigma > 0,
                 pt.le(lower, upper),
-                msg="lower_bound <= upper_bound",
+                msg="sigma > 0, lower_bound <= upper_bound",
             )
-
-        return logcdf
+        return check_parameters(logcdf, sigma > 0, msg="sigma > 0")
 
     def icdf(value, mu, sigma, lower, upper):
         is_lower_bounded, is_upper_bounded = _truncation_is_bounded(lower, upper)
@@ -1456,7 +1453,7 @@ class Exponential(PositiveContinuous):
     lam : tensor_like of float
         Rate or inverse scale (``lam`` > 0).
     scale : tensor_like of float, optional
-        Alternative parameter (scale = 1/lam).
+        Positive scale parameter (scale = 1/lam).
     """
 
     rv_op = exponential
@@ -1479,37 +1476,28 @@ class Exponential(PositiveContinuous):
             mu = pt.full(size, mu)
         return mu
 
+    @staticmethod
+    def _valid_scale(scale):
+        # The RV stores the scale, so a zero rate arrives as an infinite scale.
+        return (scale > 0) & (pt.reciprocal(scale) > 0)
+
     def logp(value, mu):
         res = -pt.log(mu) - value / mu
         res = pt.switch(pt.ge(value, 0.0), res, -np.inf)
-        return check_parameters(
-            res,
-            mu >= 0,
-            msg="mu >= 0",
-        )
+        return check_parameters(res, Exponential._valid_scale(mu), msg="scale > 0, lam > 0")
 
     def logcdf(value, mu):
-        lam = pt.reciprocal(mu)
         res = pt.switch(
             pt.lt(value, 0),
             -np.inf,
-            pt.log1mexp(-lam * value),
+            pt.log1mexp(-pt.reciprocal(mu) * value),
         )
-
-        return check_parameters(
-            res,
-            lam >= 0,
-            msg="lam >= 0",
-        )
+        return check_parameters(res, Exponential._valid_scale(mu), msg="scale > 0, lam > 0")
 
     def icdf(value, mu):
         res = -mu * pt.log1p(-value)
         res = check_icdf_value(res, value)
-        return check_icdf_parameters(
-            res,
-            mu >= 0,
-            msg="mu >= 0",
-        )
+        return check_icdf_parameters(res, Exponential._valid_scale(mu), msg="scale > 0, lam > 0")
 
 
 class Laplace(Continuous):
@@ -2544,7 +2532,7 @@ class Gamma(PositiveContinuous):
         return check_icdf_parameters(
             res,
             alpha > 0,
-            scale > 0,
+            pt.reciprocal(scale) > 0,
             msg="alpha > 0, beta > 0",
         )
 
@@ -3299,8 +3287,8 @@ class SkewNormal(Continuous):
 
         return check_parameters(
             res,
-            tau > 0,
-            msg="tau > 0",
+            sigma > 0,
+            msg="sigma > 0",
         )
 
 
@@ -3585,9 +3573,9 @@ class Rice(PositiveContinuous):
     nu : tensor_like of float, optional
         Noncentrality parameter (only required if b is not specified).
     sigma : tensor_like of float, default 1
-        Scale parameter.
+        Scale parameter (sigma > 0).
     b : tensor_like of float, optional
-        Shape parameter (alternative to nu, only required if nu is not specified).
+        Nonnegative shape parameter (alternative to nu, only required if nu is not specified).
 
     Notes
     -----
@@ -3644,9 +3632,9 @@ class Rice(PositiveContinuous):
 
         return check_parameters(
             res,
-            sigma >= 0,
+            sigma > 0,
             b >= 0,
-            msg="sigma >= 0, b >= 0",
+            msg="sigma > 0, b >= 0",
         )
 
 
