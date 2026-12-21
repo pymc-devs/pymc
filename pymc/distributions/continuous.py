@@ -3366,11 +3366,11 @@ class Triangular(BoundedContinuous):
         return mean
 
     def logp(value, lower, c, upper):
-        res = pt.switch(
-            pt.lt(value, c),
-            pt.log(2 * (value - lower) / ((upper - lower) * (c - lower))),
-            pt.log(2 * (upper - value) / ((upper - lower) * (upper - c))),
-        )
+        # Keep the distance separate so it cancels in the gradient with respect to c.
+        left = value < c
+        distance = pt.switch(left, value - lower, upper - value)
+        width = pt.switch(left, c - lower, upper - c)
+        res = pt.log(2 * distance / ((upper - lower) * width))
         res = pt.switch(pt.bitwise_and(pt.le(lower, value), pt.le(value, upper)), res, -np.inf)
         return check_parameters(
             res,

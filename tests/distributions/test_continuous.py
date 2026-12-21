@@ -193,6 +193,18 @@ class TestMatchesScipy:
             with pytest.raises(ParameterValueError):
                 icdf(invalid_dist, np.array(0.5)).eval()
 
+    def test_triangular_pdf_from_logp(self):
+        x, c = pt.vector("x"), pt.scalar("c")
+        pdf = rewrite_pregrad(pt.exp(logp(pm.Triangular.dist(c=c), x)))
+        fn = pm.compile([x, c], [pdf, pt.grad(pdf.sum(), x)])
+
+        # At both endpoints the density is zero but its interior slope is finite.
+        values = floatX([-1, 0, 0.25, 0.75, 1, 2])
+        density, slope = fn(values, 0.5)
+        npt.assert_allclose(density, [0, 0, 1, 1, 0, 0])
+        npt.assert_allclose(slope, [0, 4, 4, -4, -4, 0])
+        assert np.isnan(fn(values, 1.5)[0]).all()
+
     def test_triangular(self):
         check_logp(
             pm.Triangular,
