@@ -730,6 +730,8 @@ def _logp_forw(point, out_vars, in_vars, shared, compile_kwargs=None):
     out_list, inarray0 = join_nonshared_inputs(
         point=point, outputs=out_vars, inputs=in_vars, shared_inputs=shared
     )
-    f = compile([inarray0], out_list[0], **compile_kwargs)
+    # An invalid particle has zero weight. A NaN would corrupt the normalization.
+    logp = out_list[0]
+    f = compile([inarray0], pt.switch(pt.isnan(logp), -np.inf, logp), **compile_kwargs)
     f.trust_input = True
     return f

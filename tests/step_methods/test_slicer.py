@@ -15,6 +15,8 @@
 import numpy as np
 import pytest
 
+import pymc as pm
+
 from pymc.step_methods.slicer import Slice
 from tests import sampler_fixtures as sf
 from tests.helpers import RVsAssignmentStepsTester, StepMethodTester
@@ -50,3 +52,15 @@ class TestRVsAssignmentSlicer(RVsAssignmentStepsTester):
     @pytest.mark.parametrize("step, step_kwargs", [(Slice, {})])
     def test_continuous_steps(self, step, step_kwargs):
         self.continuous_steps(step, step_kwargs)
+
+
+def test_slice_rejects_invalid_parameters():
+    with pm.Model() as model:
+        p = pm.Normal("p", mu=0.5)
+        pm.Bernoulli("y", p=p, observed=1)
+        step = Slice(w=3.0, tune=False, rng=110)
+
+    point = model.initial_point()
+    for _ in range(20):
+        point, _ = step.step(point)
+        assert 0 < point["p"] <= 1

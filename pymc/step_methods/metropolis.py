@@ -501,7 +501,7 @@ class BinaryMetropolis(ArrayStep):
         q[switch_locs] = True - q[switch_locs]
         logp_q = logp(RaveledVars(q, point_map_info))
 
-        accept = logp_q - logp_q0
+        accept = -np.inf if np.isnan(logp_q) else logp_q - logp_q0
         q_new, accepted = metrop_select(accept, q, q0, rng=self.rng)
         self.accepted += accepted
 
@@ -814,10 +814,15 @@ class CategoricalGibbsMetropolis(ArrayStep):
             if candidate_cat != given_cat:
                 q.data[dim] = candidate_cat
                 log_probs[candidate_cat] = logp(q)
+        # Invalid candidates must have zero probability before normalization.
+        log_probs[np.isnan(log_probs)] = -np.inf
         probs = special.softmax(log_probs, axis=0)
         prob_curr, probs[given_cat] = probs[given_cat], 0.0
-        probs /= 1.0 - prob_curr
-        proposed_cat = self.rng.choice(candidates, p=probs)
+        if prob_curr == 1:
+            q.data[dim] = given_cat
+            return logp_curr
+        # Normalize only for the draw. The acceptance ratio uses the original mass.
+        proposed_cat = self.rng.choice(candidates, p=probs / (1.0 - prob_curr))
         accept_ratio = (1.0 - prob_curr) / (1.0 - probs[proposed_cat])
         if not np.isfinite(accept_ratio) or self.rng.uniform() >= accept_ratio:
             q.data[dim] = given_cat
@@ -1254,6 +1259,8 @@ def delta_logp(
 
     if compile_kwargs is None:
         compile_kwargs = {}
-    f = compile([inarray1, inarray0], logp1 - logp0, **compile_kwargs)
+    # Record zero acceptance probability for invalid proposals in sampler statistics.
+    delta = logp1 - logp0
+    f = compile([inarray1, inarray0], pt.switch(pt.isnan(delta), -np.inf, delta), **compile_kwargs)
     f.trust_input = True
     return f
