@@ -510,6 +510,18 @@ class TestMatchesScipy:
             lambda q, lam: st.expon.ppf(q, loc=0, scale=1 / lam),
         )
 
+    def test_exponential_cdf_from_logcdf(self):
+        x, lam = pt.vector("x"), pt.scalar("lam")
+        cdf = rewrite_pregrad(pt.exp(logcdf(pm.Exponential.dist(lam=lam), x)))
+        fn = pm.compile([x, lam], [cdf, pt.grad(cdf.sum(), x)])
+
+        # The right derivative at zero is lam, even though logcdf(0) is -inf.
+        values = floatX([-1, 0, 1e-20, 1])
+        prob, density = fn(values, 2.0)
+        npt.assert_allclose(prob, st.expon.cdf(values, scale=0.5))
+        npt.assert_allclose(density, st.expon.pdf(values, scale=0.5))
+        assert np.isnan(fn(values, -1.0)[0]).all()
+
     @pytest.mark.parametrize("size", [None, 3])
     def test_exponential_logccdf(self, size):
         """Cancel the two log complements before differentiation, even across a resize."""
