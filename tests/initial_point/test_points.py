@@ -311,3 +311,12 @@ def test_pickling_issue_5090():
     model = cloudpickle.loads(cloudpickle.dumps(model))
     ip_after = model.initial_point(random_seed=5090)
     assert ip_before["x"] == ip_after["x"]
+
+
+def test_package_reexports_points_module():
+    import pymc.initial_point as package
+
+    from pymc.initial_point import points
+
+    for name in package.__all__:
+        assert getattr(package, name) is getattr(points, name)

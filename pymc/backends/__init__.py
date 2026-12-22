@@ -79,7 +79,7 @@ from pymc.backends.base import BaseTrace, IBaseTrace
 from pymc.backends.ndarray import NDArray
 from pymc.blocking import PointType
 from pymc.model import Model
-from pymc.step_methods.compound import BlockedStep, CompoundStep
+from pymc.step_methods.legacy.compound import BlockedStep, CompoundStep
 
 if TYPE_CHECKING:
     from pymc.backends.zarr import ZarrTrace

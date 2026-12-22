@@ -30,7 +30,7 @@ pymc/distributions/custom.py
 pymc/distributions/multivariate.py
 pymc/distributions/timeseries.py
 pymc/distributions/truncated.py
-pymc/initial_point.py
+pymc/initial_point/points.py
 pymc/logprob/basic.py
 pymc/logprob/mixture.py
 pymc/logprob/rewriting.py

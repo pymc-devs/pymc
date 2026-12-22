@@ -12,7 +12,19 @@
 #   See the License for the specific language governing permissions and
 #   limitations under the License.
 
-"""Hamiltonian Monte Carlo."""
+"""Old path of :mod:`pymc.step_methods.legacy.hmc`; it is the same module object.
 
-from pymc.step_methods.hmc.hmc import HamiltonianMC
-from pymc.step_methods.hmc.nuts import NUTS
+The submodules are aliased first, so that ``import pymc.step_methods.hmc.nuts`` finds the
+legacy module instead of loading a second copy of it from the legacy package's path.
+"""
+
+import importlib
+import sys
+
+from pymc.step_methods.legacy import hmc as _module
+from pymc.step_methods.legacy.hmc import *
+
+for _name in ("base_hmc", "hmc", "integration", "nuts", "quadpotential"):
+    sys.modules[f"{__name__}.{_name}"] = importlib.import_module(f"{_module.__name__}.{_name}")
+
+sys.modules[__name__] = _module

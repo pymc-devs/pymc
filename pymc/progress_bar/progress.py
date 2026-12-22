@@ -34,7 +34,7 @@ from pymc.progress_bar.rich_progress import (
 
 if TYPE_CHECKING:
     from pymc.smc.kernels import SMC_KERNEL
-    from pymc.step_methods.compound import BlockedStep, CompoundStep
+    from pymc.step_methods.legacy.compound import BlockedStep, CompoundStep
 
 
 ProgressBarOptions = Literal[
