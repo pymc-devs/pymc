@@ -126,10 +126,27 @@ def run_chain(
     earlier phase tuned also receive ``init_result``. At each phase end, the adapters' final
     values replace the hyperparameters and the loop saves a checkpoint; at the chain's end it
     saves the finalized state. A progress's ``elapsed`` counts the time spent in this function.
+
+    ``step.init`` completes the starting state, and the loop then sets its ``bundle_fingerprint``
+    to the bundle's. The next states carry it along, so each recorded point and checkpoint says
+    which bundle its derived fields, such as ``logp``, were computed with.
+
+    Raises
+    ------
+    ValueError
+        At the first ``next()``, if the starting state carries another bundle's fingerprint: it
+        comes from a chain that ran with another model or other data. ``step.init`` keeps the
+        derived fields that are already set, so the chain would go on from the other model's
+        ``logp``. A state without a fingerprint, such as a new one, is accepted.
     """
     if start.boundary == "end":
         return  # resuming a chain that had already ended
-    state = step.init(start.state, bundle)
+    if start.state.bundle_fingerprint not in (None, bundle.fingerprint):
+        raise ValueError(
+            "The model isn't the one the chain's starting state was computed with: its bundle's "
+            "fingerprint differs"
+        )
+    state = step.init(start.state, bundle).replace(bundle_fingerprint=bundle.fingerprint)
     progress = start.progress
     tuned: set[tuple[int | None, str]] = set()  # hyperparameters an earlier phase tuned
     for phase_idx, resolved in enumerate(schedule):

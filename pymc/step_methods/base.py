@@ -131,6 +131,12 @@ class StepState(Generic[ParamsT]):
 
     Authors subclass it and add fields, such as values derived from the position (the log
     density, its gradient), which :meth:`new` leaves empty and ``Step.init`` computes.
+
+    Steps don't set ``bundle_fingerprint``: the chain loop does, once ``Step.init`` has computed
+    the derived fields. A chain that goes on from a checkpoint compares it with its bundle's
+    fingerprint, to detect that the model or its data changed. ``Step.transition`` must carry it
+    along, so build each new state from the previous one, with ``state.replace(...)``; a state
+    built from scratch loses it.
     """
 
     position: np.ndarray  # this step's block, raveled, in the bundle's space
@@ -138,7 +144,7 @@ class StepState(Generic[ParamsT]):
     rng: np.random.Generator  # one independent stream per chain
     iteration: int = 0
     cond: RaveledVars | None = None  # other blocks' values, inside a compound
-    bundle_fingerprint: str | None = None  # which bundle the derived fields were computed with
+    bundle_fingerprint: str | None = None  # the derived fields' bundle; the loop sets it
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)

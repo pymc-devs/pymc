@@ -81,7 +81,10 @@ def test_runs_and_reports_in_order(model):
         1: {"tune": 3, "sample": 5},
     }
     assert set(handle.progress()) == {0, 1}
-    assert {c: r.boundary for c, r in storage.resume().chains.items()} == {0: "end", 1: "end"}
+    stored = storage.resume()
+    assert {c: r.boundary for c, r in stored.chains.items()} == {0: "end", 1: "end"}
+    states = [decode_value(r.payload).state for r in stored.chains.values()]
+    assert [state.bundle_fingerprint for state in states] == [stored.run.fingerprint] * 2
     later = []
     handle.add_done_callback(later.append)
     assert later == [handle]

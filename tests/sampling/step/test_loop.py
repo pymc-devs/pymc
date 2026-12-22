@@ -48,11 +48,11 @@ def schedule(tune=5, draws=3, adapters=(SCALE,)):
     )
 
 
-def run(step=None, sched=None, start=None, recorder=None):
+def run(step=None, sched=None, start=None, recorder=None, bundle=BUNDLE):
     recorder = ListRecorder() if recorder is None else recorder
     loop = run_chain(
         step or ToyStep(),
-        BUNDLE,
+        bundle,
         sched or schedule(),
         INIT_RESULT,
         recorder,
@@ -192,6 +192,25 @@ def test_resuming_an_ended_chain_runs_nothing():
     list(loop)
     loop, rest = run(start=decode_value(recorder.checkpoints[-1]))
     assert list(loop) == [] and rest.records == [] and rest.checkpoints == []
+
+
+def test_states_carry_the_bundle_fingerprint():
+    loop, recorder = run()
+    list(loop)
+    saved = recorder.points() + [decode_value(c) for c in recorder.checkpoints]
+    assert len(saved) == 8 + 3
+    assert {point.state.bundle_fingerprint for point in saved} == {BUNDLE.fingerprint}
+
+
+def test_resuming_with_another_bundle_raises():
+    loop, recorder = run()
+    list(loop)
+    other = NormalBundle(space=BUNDLE.space, fingerprint="other")
+    for encoded in (recorder.records[1][1], recorder.checkpoints[0]):  # mid-phase, phase end
+        loop, rest = run(start=decode_value(encoded), bundle=other)
+        with pytest.raises(ValueError, match="fingerprint differs"):
+            next(loop)
+        assert rest.records == [] and rest.checkpoints == []
 
 
 def test_with_params():
