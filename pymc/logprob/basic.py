@@ -291,7 +291,7 @@ def logcdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variabl
     if not isinstance(value, Variable):
         value = pt.as_tensor_variable(value, dtype=rv.dtype)
     try:
-        return _logcdf_helper(rv, value)
+        expr = _logcdf_helper(rv, value)
     except NotImplementedError:
         # Try to rewrite rv
         fgraph = construct_ir_fgraph({rv: value})
@@ -301,7 +301,10 @@ def logcdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variabl
         [expr] = cleanup_ir([expr])
         if warn_rvs:
             _warn_rvs_in_inferred_graph([expr])
-        return expr
+
+    if rv.type.numpy_dtype.kind == "f":
+        expr = pt.switch(pt.isinf(value), pt.switch(value > 0, 0.0, -np.inf), expr)
+    return expr
 
 
 def logccdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variable:
@@ -356,7 +359,7 @@ def logccdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variab
     if not isinstance(value, Variable):
         value = pt.as_tensor_variable(value, dtype=rv.dtype)
     try:
-        return _logccdf_helper(rv, value)
+        expr = _logccdf_helper(rv, value)
     except NotImplementedError:
         # Try to rewrite rv
         fgraph = construct_ir_fgraph({rv: value})
@@ -366,7 +369,10 @@ def logccdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variab
         [expr] = cleanup_ir([expr])
         if warn_rvs:
             _warn_rvs_in_inferred_graph([expr])
-        return expr
+
+    if rv.type.numpy_dtype.kind == "f":
+        expr = pt.switch(pt.isinf(value), pt.switch(value > 0, -np.inf, 0.0), expr)
+    return expr
 
 
 def icdf(rv: Variable, value: Variable | TensorLike, warn_rvs=True) -> Variable:

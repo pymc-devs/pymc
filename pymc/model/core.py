@@ -556,15 +556,16 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
             for var in self.value_vars
             if var in input_vars and var not in grad_vars
         }
-        return ValueGradFunction(
-            costs,
-            grad_vars,
-            extra_vars_and_values,
-            model=self,
-            initial_point=initial_point,
-            ravel_inputs=ravel_inputs,
-            **kwargs,
-        )
+        with self:
+            return ValueGradFunction(
+                costs,
+                grad_vars,
+                extra_vars_and_values,
+                model=self,
+                initial_point=initial_point,
+                ravel_inputs=ravel_inputs,
+                **kwargs,
+            )
 
     def compile_logp(
         self,
@@ -768,7 +769,8 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
                     )
 
         cost = self.logp(jacobian=jacobian)
-        cost = rewrite_pregrad(cost)
+        with self:
+            cost = rewrite_pregrad(cost)
         return gradient(cost, value_vars)
 
     def d2logp(
@@ -808,7 +810,8 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
                     )
 
         cost = self.logp(jacobian=jacobian)
-        cost = rewrite_pregrad(cost)
+        with self:
+            cost = rewrite_pregrad(cost)
         return hessian(cost, value_vars, negate_output=negate_output)
 
     @property
@@ -1713,11 +1716,11 @@ class Model(BaseModel):
         effect on the model. They can't be used for label-based broadcasting or indexing.
         You must use numpy-like operations for those behaviors.
     check_bounds : bool
-        Ensure that input parameters to distributions are in a valid
-        range. If your model is built in a way where you know your
-        parameters can only take on valid values you can set this to
-        False for increased speed. This should not be used if your model
-        contains discrete variables.
+        Check distribution parameters during compilation and before differentiation.
+        By default, invalid parameters yield NaN in compiled log probabilities.
+        Values outside a valid distribution's support still have log probability
+        -inf. Set this to False only if the model guarantees valid parameters.
+        This should not be used if your model contains discrete variables.
     model : PyMC model, optional
         A parent model that this model belongs to. If not specified and the current model
         is created inside another model's context, the parent model will be set to that model.

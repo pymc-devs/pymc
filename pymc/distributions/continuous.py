@@ -49,11 +49,11 @@ from pytensor.tensor.random.basic import (
 )
 from pytensor.tensor.random.op import RandomVariable
 from pytensor.tensor.random.utils import normalize_size_param
-from pytensor.tensor.variable import TensorConstant, TensorVariable
+from pytensor.tensor.variable import TensorVariable
 
 from pymc.distributions.custom import CustomDist
 from pymc.logprob.abstract import _logprob_helper
-from pymc.logprob.basic import TensorLike, icdf
+from pymc.logprob.basic import TensorLike, icdf, logccdf, logcdf
 from pymc.pytensorf import normalize_rng_param
 
 try:
@@ -587,9 +587,10 @@ truncated_normal = TruncatedNormalRV()
 
 def _truncation_is_bounded(lower, upper):
     """Whether each truncation bound is finite, when this can be known statically."""
-    is_lower_bounded = not (isinstance(lower, TensorConstant) and np.all(np.isneginf(lower.value)))
-    is_upper_bounded = not (isinstance(upper, TensorConstant) and np.all(np.isinf(upper.value)))
-    return is_lower_bounded, is_upper_bounded
+    # A vector bound can give the opposite, infinite bound a leading DimShuffle.
+    lower = get_underlying_scalar_constant_value(lower, elemwise=False, raise_not_constant=False)
+    upper = get_underlying_scalar_constant_value(upper, elemwise=False, raise_not_constant=False)
+    return lower != -np.inf, upper != np.inf
 
 
 class TruncatedNormal(BoundedContinuous):
@@ -718,17 +719,18 @@ class TruncatedNormal(BoundedContinuous):
 
     def logp(value, mu, sigma, lower, upper):
         is_lower_bounded, is_upper_bounded = _truncation_is_bounded(lower, upper)
+        normal_rv = Normal.dist(mu, sigma)
 
         if is_lower_bounded and is_upper_bounded:
             norm = log_diff_normal_cdf(mu, sigma, upper, lower)
         elif is_lower_bounded:
-            norm = normal_lccdf(mu, sigma, lower)
+            norm = logccdf(normal_rv, lower)
         elif is_upper_bounded:
-            norm = normal_lcdf(mu, sigma, upper)
+            norm = logcdf(normal_rv, upper)
         else:
             norm = 0.0
 
-        logp = _logprob_helper(Normal.dist(mu, sigma), value) - norm
+        logp = _logprob_helper(normal_rv, value) - norm
 
         if is_lower_bounded:
             logp = pt.switch(value < lower, -np.inf, logp)
@@ -737,13 +739,13 @@ class TruncatedNormal(BoundedContinuous):
             logp = pt.switch(value > upper, -np.inf, logp)
 
         if is_lower_bounded and is_upper_bounded:
-            logp = check_parameters(
+            return check_parameters(
                 logp,
+                sigma > 0,
                 pt.le(lower, upper),
-                msg="lower_bound <= upper_bound",
+                msg="sigma > 0, lower_bound <= upper_bound",
             )
-
-        return logp
+        return check_parameters(logp, sigma > 0, msg="sigma > 0")
 
     def logcdf(value, mu, sigma, lower, upper):
         logcdf = log_diff_normal_cdf(mu, sigma, value, lower) - log_diff_normal_cdf(
@@ -759,13 +761,13 @@ class TruncatedNormal(BoundedContinuous):
             logcdf = pt.switch(value < upper, logcdf, 0.0)
 
         if is_lower_bounded and is_upper_bounded:
-            logcdf = check_parameters(
+            return check_parameters(
                 logcdf,
+                sigma > 0,
                 pt.le(lower, upper),
-                msg="lower_bound <= upper_bound",
+                msg="sigma > 0, lower_bound <= upper_bound",
             )
-
-        return logcdf
+        return check_parameters(logcdf, sigma > 0, msg="sigma > 0")
 
     def icdf(value, mu, sigma, lower, upper):
         is_lower_bounded, is_upper_bounded = _truncation_is_bounded(lower, upper)
@@ -1451,7 +1453,7 @@ class Exponential(PositiveContinuous):
     lam : tensor_like of float
         Rate or inverse scale (``lam`` > 0).
     scale : tensor_like of float, optional
-        Alternative parameter (scale = 1/lam).
+        Positive scale parameter (scale = 1/lam).
     """
 
     rv_op = exponential
@@ -1474,37 +1476,28 @@ class Exponential(PositiveContinuous):
             mu = pt.full(size, mu)
         return mu
 
+    @staticmethod
+    def _valid_scale(scale):
+        # The RV stores the scale, so a zero rate arrives as an infinite scale.
+        return (scale > 0) & (pt.reciprocal(scale) > 0)
+
     def logp(value, mu):
         res = -pt.log(mu) - value / mu
         res = pt.switch(pt.ge(value, 0.0), res, -np.inf)
-        return check_parameters(
-            res,
-            mu >= 0,
-            msg="mu >= 0",
-        )
+        return check_parameters(res, Exponential._valid_scale(mu), msg="scale > 0, lam > 0")
 
     def logcdf(value, mu):
-        lam = pt.reciprocal(mu)
         res = pt.switch(
             pt.lt(value, 0),
             -np.inf,
-            pt.log1mexp(-lam * value),
+            pt.log1mexp(-pt.reciprocal(mu) * value),
         )
-
-        return check_parameters(
-            res,
-            lam >= 0,
-            msg="lam >= 0",
-        )
+        return check_parameters(res, Exponential._valid_scale(mu), msg="scale > 0, lam > 0")
 
     def icdf(value, mu):
         res = -mu * pt.log1p(-value)
         res = check_icdf_value(res, value)
-        return check_icdf_parameters(
-            res,
-            mu >= 0,
-            msg="mu >= 0",
-        )
+        return check_icdf_parameters(res, Exponential._valid_scale(mu), msg="scale > 0, lam > 0")
 
 
 class Laplace(Continuous):
@@ -2539,7 +2532,7 @@ class Gamma(PositiveContinuous):
         return check_icdf_parameters(
             res,
             alpha > 0,
-            scale > 0,
+            pt.reciprocal(scale) > 0,
             msg="alpha > 0, beta > 0",
         )
 
@@ -3294,8 +3287,8 @@ class SkewNormal(Continuous):
 
         return check_parameters(
             res,
-            tau > 0,
-            msg="tau > 0",
+            sigma > 0,
+            msg="sigma > 0",
         )
 
 
@@ -3373,11 +3366,11 @@ class Triangular(BoundedContinuous):
         return mean
 
     def logp(value, lower, c, upper):
-        res = pt.switch(
-            pt.lt(value, c),
-            pt.log(2 * (value - lower) / ((upper - lower) * (c - lower))),
-            pt.log(2 * (upper - value) / ((upper - lower) * (upper - c))),
-        )
+        # Keep the distance separate so it cancels in the gradient with respect to c.
+        left = value < c
+        distance = pt.switch(left, value - lower, upper - value)
+        width = pt.switch(left, c - lower, upper - c)
+        res = pt.log(2 * distance / ((upper - lower) * width))
         res = pt.switch(pt.bitwise_and(pt.le(lower, value), pt.le(value, upper)), res, -np.inf)
         return check_parameters(
             res,
@@ -3580,9 +3573,9 @@ class Rice(PositiveContinuous):
     nu : tensor_like of float, optional
         Noncentrality parameter (only required if b is not specified).
     sigma : tensor_like of float, default 1
-        Scale parameter.
+        Scale parameter (sigma > 0).
     b : tensor_like of float, optional
-        Shape parameter (alternative to nu, only required if nu is not specified).
+        Nonnegative shape parameter (alternative to nu, only required if nu is not specified).
 
     Notes
     -----
@@ -3639,9 +3632,9 @@ class Rice(PositiveContinuous):
 
         return check_parameters(
             res,
-            sigma >= 0,
+            sigma > 0,
             b >= 0,
-            msg="sigma >= 0, b >= 0",
+            msg="sigma > 0, b >= 0",
         )
 
 

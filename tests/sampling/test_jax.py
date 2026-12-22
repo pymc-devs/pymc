@@ -222,6 +222,16 @@ def test_replace_shared_variables():
         _replace_shared_variables([x])
 
 
+@pytest.mark.parametrize("check_bounds", [True, False])
+def test_get_jaxified_logp_invalid_parameters(check_bounds):
+    with pm.Model(check_bounds=check_bounds) as model:
+        p = pm.Flat("p")
+        pm.Bernoulli("y", p=p, observed=1)
+
+    fn = get_jaxified_logp(model)
+    np.testing.assert_allclose(fn([np.array(2.0)]), np.nan if check_bounds else np.log(2.0))
+
+
 def test_get_jaxified_logp():
     with pm.Model() as m:
         x = pm.Flat("x")

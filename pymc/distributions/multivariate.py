@@ -1638,12 +1638,8 @@ class LKJCorr(BoundedContinuous):
 
         row_norms = pt.sum(value**2, axis=-1)
 
-        return check_parameters(
-            result,
-            eta > 0,
-            pt.isclose(row_norms, 1.0),
-            msg="Invalid values passed to LKJCorr logp: value is not a valid correlationm matrix or eta <= 0.",
-        )
+        in_support = pt.all(pt.isclose(row_norms, 1.0), axis=-1)
+        return check_parameters(pt.switch(in_support, result, -np.inf), eta > 0, msg="eta > 0")
 
 
 @_default_transform.register(LKJCorr)
@@ -2766,15 +2762,18 @@ def zerosumnormal_logp(op, values, rng, size, sigma, support_shape, **kwargs):
 
     # float32 values cannot meet the float64 tolerance
     atol = 1e-9 if value.dtype == "float64" else 1e-4
+    support_axes = tuple(range(-n_zerosum_axes, 0))
     zerosums = [
-        pt.all(pt.isclose(pt.mean(value, axis=-axis - 1), 0, atol=atol))
-        for axis in range(n_zerosum_axes)
+        pt.all(
+            pt.isclose(pt.mean(value, axis=axis, keepdims=True), 0, atol=atol), axis=support_axes
+        )
+        for axis in support_axes
     ]
 
     out = pt.sum(
         -0.5 * pt.pow(value / sigma, 2)
         - (pt.log(pt.sqrt(2.0 * np.pi)) + pt.log(sigma)) * _degrees_of_freedom / _full_size,
-        axis=tuple(np.arange(-n_zerosum_axes, 0)),
+        axis=support_axes,
     )
-
-    return check_parameters(out, *zerosums, msg="mean(value, axis=n_zerosum_axes) = 0")
+    out = pt.switch(pt.all(zerosums, axis=0), out, -np.inf)
+    return check_parameters(out, sigma > 0, msg="sigma > 0")

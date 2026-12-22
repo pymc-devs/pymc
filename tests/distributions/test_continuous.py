@@ -23,6 +23,7 @@ import scipy.special as sp
 import scipy.stats as st
 
 from pytensor.compile.mode import Mode
+from pytensor.graph.traversal import ancestors
 
 import pymc as pm
 
@@ -30,7 +31,7 @@ from pymc.distributions.continuous import get_tau_sigma, interpolated
 from pymc.distributions.dist_math import clipped_beta_rvs
 from pymc.logprob.basic import icdf, logcdf, logp
 from pymc.logprob.utils import ParameterValueError
-from pymc.pytensorf import floatX
+from pymc.pytensorf import floatX, rewrite_pregrad
 from pymc.testing import (
     BaseTestDistributionRandom,
     Circ,
@@ -191,6 +192,18 @@ class TestMatchesScipy:
                 logcdf(invalid_dist, np.array(0.5)).eval()
             with pytest.raises(ParameterValueError):
                 icdf(invalid_dist, np.array(0.5)).eval()
+
+    def test_triangular_pdf_from_logp(self):
+        x, c = pt.vector("x"), pt.scalar("c")
+        pdf = rewrite_pregrad(pt.exp(logp(pm.Triangular.dist(c=c), x)))
+        fn = pm.compile([x, c], [pdf, pt.grad(pdf.sum(), x)])
+
+        # At both endpoints the density is zero but its interior slope is finite.
+        values = floatX([-1, 0, 0.25, 0.75, 1, 2])
+        density, slope = fn(values, 0.5)
+        npt.assert_allclose(density, [0, 0, 1, 1, 0, 0])
+        npt.assert_allclose(slope, [0, 4, 4, -4, -4, 0])
+        assert np.isnan(fn(values, 1.5)[0]).all()
 
     def test_triangular(self):
         check_logp(
@@ -450,6 +463,35 @@ class TestMatchesScipy:
             {"a": Rplusbig, "b": Rplusbig},
         )
 
+    @pytest.mark.parametrize(
+        "dist, param, kwargs",
+        [
+            (pm.Exponential, "scale", {}),
+            (pm.Exponential, "lam", {}),
+            (pm.Gamma, "beta", {"alpha": 2}),
+            (pm.TruncatedNormal, "sigma", {"lower": 0.0, "upper": 2.0}),
+            (pm.TruncatedNormal, "sigma", {"upper": [2.0, np.inf]}),
+        ],
+        ids=["scale", "rate", "gamma", "truncated_normal", "truncated_normal_mixed"],
+    )
+    def test_positive_scale_or_rate(self, dist, param, kwargs):
+        scale = pt.scalar(param)
+        rv = dist.dist(**kwargs, **{param: scale})
+        fn = pm.compile([scale], [logp(rv, 1.0), logcdf(rv, 1.0), pm.logccdf(rv, 1.0)])
+        quantile = pm.compile([scale], icdf(rv, 0.5))
+        assert np.isfinite(fn(1.0)).all()
+        assert np.isfinite(quantile(1.0)).all()
+        for invalid in [0.0, -1.0]:
+            assert np.isnan(fn(invalid)).all()
+            with pytest.raises(ParameterValueError):
+                quantile(invalid)
+
+    def test_rice_zero_shape(self):
+        sigma = pt.scalar("sigma")
+        fn = pm.compile([sigma], logp(pm.Rice.dist(b=0.0, sigma=sigma), 1.0))
+        npt.assert_allclose(fn(1.0), -0.5)
+        assert np.isnan(fn(0.0))
+
     def test_exponential(self):
         check_logp(
             pm.Exponential,
@@ -468,6 +510,36 @@ class TestMatchesScipy:
             {"lam": Rplus},
             lambda q, lam: st.expon.ppf(q, loc=0, scale=1 / lam),
         )
+
+    def test_exponential_cdf_from_logcdf(self):
+        x, lam = pt.vector("x"), pt.scalar("lam")
+        cdf = rewrite_pregrad(pt.exp(logcdf(pm.Exponential.dist(lam=lam), x)))
+        fn = pm.compile([x, lam], [cdf, pt.grad(cdf.sum(), x)])
+
+        # The right derivative at zero is lam, even though logcdf(0) is -inf.
+        values = floatX([-1, 0, 1e-20, 1])
+        prob, density = fn(values, 2.0)
+        npt.assert_allclose(prob, st.expon.cdf(values, scale=0.5))
+        npt.assert_allclose(density, st.expon.pdf(values, scale=0.5))
+        assert np.isnan(fn(values, -1.0)[0]).all()
+
+    @pytest.mark.parametrize("size", [None, 3])
+    def test_exponential_logccdf(self, size):
+        """Cancel the two log complements before differentiation, even across a resize."""
+        value, log_scale = pt.scalars("value", "log_scale")
+        rv = pm.Exponential.dist(scale=pt.exp(log_scale), size=size)
+        logccdf = rewrite_pregrad(pm.logccdf(rv, value))
+        assert not any(v.owner_op == pt.log1mexp for v in ancestors([logccdf]))
+
+        dlogccdf = pt.grad(logccdf.sum(), log_scale)
+        logccdf_fn = pm.compile([value, log_scale], [logccdf, dlogccdf])
+        scale = 2.0
+        for x in [-np.inf, -1.0, 0.0, 1.0, 2000.0, np.inf]:
+            actual, gradient = logccdf_fn(x, floatX(np.log(scale)))
+            assert actual.shape == (() if size is None else (size,))
+            npt.assert_allclose(actual, st.expon.logsf(x, scale=scale))
+            if np.isfinite(x):
+                npt.assert_allclose(gradient, actual.size * max(x, 0) / scale)
 
     def test_laplace(self):
         check_logp(
@@ -662,6 +734,21 @@ class TestMatchesScipy:
             pm.HalfCauchy, {"beta": Rplusbig}, lambda q, beta: st.halfcauchy.ppf(q, scale=beta)
         )
 
+    @pytest.mark.parametrize("link", [pt.exp, pt.sigmoid], ids=["exp", "sigmoid"])
+    def test_gamma_log_rate_underflow(self, link):
+        # Both links have log(rate) ≈ x in the far left tail. For alpha=2 and
+        # y=1, logp = 2 * log(rate) - rate, even when rate rounds to zero.
+        with pm.Model() as model:
+            x = pm.Flat("x")
+            pm.Gamma("y", alpha=2, beta=link(x), observed=pm.Data("obs", 1.0))
+
+        logp = model.compile_logp()
+        dlogp = model.compile_dlogp()
+        point = {"x": -1000.0}
+        npt.assert_allclose(logp(point), -2000.0)
+        npt.assert_allclose(dlogp(point), [2.0])
+        assert np.isnan(logp({"x": -np.inf}))
+
     def test_gamma_logp(self):
         check_logp(
             pm.Gamma,
@@ -743,6 +830,17 @@ class TestMatchesScipy:
             test_fun,
             decimal=select_by_precision(float64=4, float32=3),
         )
+
+    def test_pareto_censored_tail(self):
+        with pm.Model() as model:
+            alpha = pm.Flat("alpha")
+            limit = pm.Data("limit", 100.0)
+            pm.Censored("y", pm.Pareto.dist(alpha, m=1.0), lower=None, upper=limit, observed=limit)
+
+        # The survival probability 100**-200 underflows, but its log is finite.
+        point = {"alpha": 200.0}
+        npt.assert_allclose(model.compile_logp()(point), -200 * np.log(100))
+        npt.assert_allclose(model.compile_dlogp()(point), [-np.log(100)])
 
     def test_pareto(self):
         check_logp(
@@ -1039,6 +1137,20 @@ class TestMatchesScipy:
         fn = pytensor.function([value], pm.logcdf(rv, value))
         values = np.array([-2.0, -1.0, 0.0, 2.0, 3.0])
         np.testing.assert_allclose(fn(values), st.truncnorm.logcdf(values, -1, 2))
+
+    @pytest.mark.parametrize("side, sign", [("lower", -1), ("upper", 1)])
+    def test_truncated_normal_mixed_bounds(self, side, sign):
+        mu, log_sigma = pt.scalars("mu", "log_sigma")
+        # Keep the support check in the graph during differentiation.
+        bound = pt.vector(side)
+        rv = pm.TruncatedNormal.dist(mu=mu, sigma=pt.exp(log_sigma), **{side: bound})
+        logp = rewrite_pregrad(pm.logp(rv, sign * np.array([0.5, 2.0])).sum())
+        fn = pm.compile([mu, log_sigma, bound], [logp, *pt.grad(logp, [mu, log_sigma])])
+
+        value, *grad = fn(0.0, 0.0, sign * floatX([1.0, np.inf]))
+        correction = st.norm.pdf(1) / st.norm.cdf(1)
+        npt.assert_allclose(value, st.norm.logpdf([0.5, 2.0]).sum() - st.norm.logcdf(1), rtol=1e-6)
+        npt.assert_allclose(grad, [sign * (2.5 + correction), 2.25 + correction], rtol=1e-6)
 
     def test_truncated_normal(self):
         def scipy_logp(value, mu, sigma, lower, upper):

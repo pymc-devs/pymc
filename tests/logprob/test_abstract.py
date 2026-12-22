@@ -41,12 +41,14 @@ import pytensor.tensor as pt
 import pytest
 import scipy.stats.distributions as sp
 
+from pytensor.graph.traversal import ancestors
 from pytensor.scalar import Exp, exp
 
 import pymc as pm
 
 from pymc.logprob.abstract import MeasurableElemwise, MeasurableOp, _logcdf_helper
 from pymc.logprob.basic import logccdf, logcdf
+from pymc.logprob.utils import CheckParameterValue, ParameterValueError
 
 
 def assert_equal_hash(classA, classB):
@@ -129,7 +131,6 @@ def test_logccdf_fallback():
     Normal implements a specialized logccdf using erfc/erfcx, so its graph, even
     before rewrites, should not contain log1mexp.
     """
-    from pytensor.graph.traversal import ancestors
     from pytensor.scalar.math import Log1mexp
     from pytensor.tensor.elemwise import Elemwise
 
@@ -148,6 +149,29 @@ def test_logccdf_fallback():
     # Normal has logccdf - should NOT use fallback
     normal_logccdf = logccdf(pm.Normal.dist(0, 1), 0.5)
     assert not graph_contains_log1mexp(normal_logccdf)
+
+
+@pytest.mark.parametrize("size", [None, 3])
+def test_logccdf_fallback_parameter_check(size):
+    lower = pt.scalar("lower")
+    rv = pm.Uniform.dist(lower, 1, size=size)
+    logsf = logccdf(rv, 0.5)
+
+    checks = [
+        var.owner for var in ancestors([logsf]) if isinstance(var.owner_op, CheckParameterValue)
+    ]
+    assert len(checks) == 1
+
+    fn = pm.compile([lower], [logcdf(rv, 0.5), logsf])
+    shape = () if size is None else (size,)
+    np.testing.assert_allclose(fn(0.0), np.full((2, *shape), np.log(0.5)))
+    np.testing.assert_equal(fn(2.0), np.full((2, *shape), np.nan))
+    cdf, sf = fn(0.75)
+    np.testing.assert_equal(cdf, np.full(shape, -np.inf))
+    np.testing.assert_equal(sf, np.zeros(shape))
+
+    with pytest.raises(ParameterValueError, match="lower <= upper"):
+        logsf.eval({lower: 2.0})
 
 
 def test_logccdf_discrete():

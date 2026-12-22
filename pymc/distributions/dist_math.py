@@ -56,25 +56,25 @@ def check_parameters(
     expr: Variable,
     *conditions: Iterable[Variable],
     msg: str = "",
-    can_be_replaced_by_ninf: bool = True,
+    can_be_replaced_by_nan: bool = True,
 ):
     """Wrap an expression in a CheckParameterValue that asserts several conditions are met.
 
     When conditions are not met a ParameterValueError assertion is raised,
     with an optional custom message defined by `msg`.
 
-    When the flag `can_be_replaced_by_ninf` is True (default), PyMC is allowed to replace the
-    assertion by a switch(condition, expr, -inf). This is used for logp graphs!
+    By default PyMC replaces the assertion with a switch returning NaN for
+    invalid parameters during compilation and before differentiation. Set
+    ``can_be_replaced_by_nan=False`` to keep the assertion (e.g. for ICDFs).
 
     If `expr` is an XTensorVariable, the result keeps its dims.
 
-    Note that check_parameter should not be used to enforce the logic of the
-    expression under the normal parameter support as it can be disabled by the user via
-    check_bounds = False in pm.Model()
+    Enforce value support separately in the distribution. A valid distribution
+    assigns zero probability outside its support even with ``check_bounds=False``.
     """
     if isinstance(expr, XTensorVariable):
         checked = check_parameters(
-            expr.values, *conditions, msg=msg, can_be_replaced_by_ninf=can_be_replaced_by_ninf
+            expr.values, *conditions, msg=msg, can_be_replaced_by_nan=can_be_replaced_by_nan
         )
         return xtensor_from_tensor(checked, dims=expr.dims)
 
@@ -88,10 +88,10 @@ def check_parameters(
         conditions_.append(cond)
     all_true_scalar = pt.all([pt.all(cond) for cond in conditions_])
 
-    return CheckParameterValue(msg, can_be_replaced_by_ninf)(expr, all_true_scalar)
+    return CheckParameterValue(msg, can_be_replaced_by_nan)(expr, all_true_scalar)
 
 
-check_icdf_parameters = partial(check_parameters, can_be_replaced_by_ninf=False)
+check_icdf_parameters = partial(check_parameters, can_be_replaced_by_nan=False)
 
 
 def check_icdf_value(expr: Variable, value: Variable) -> Variable:

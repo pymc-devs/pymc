@@ -63,6 +63,26 @@ class TestMetropolisUniform(sf.MetropolisFixture, sf.UniformFixture):
 
 
 class TestMetropolis:
+    def test_invalid_parameter_proposal(self):
+        with pm.Model() as model:
+            p = pm.Normal("p", mu=0.5)
+            pm.Bernoulli("y", p=p, observed=1)
+            step = Metropolis()
+        step.proposal_dist = lambda rng: np.array([1.0])
+        point, [stats] = step.step(model.initial_point())
+        assert point["p"] == 0.5
+        assert stats["accept"] == 0
+
+    @pytest.mark.parametrize("slope, expected", [(1.0, 0), (0.5, 1)])
+    def test_proportional_invalid_candidates(self, slope, expected):
+        # Either only the current category is valid, or one alternative has equal mass.
+        with pm.Model() as model:
+            index = pm.Categorical("index", p=[0.5, 0.25, 0.25], initval=0)
+            pm.Bernoulli("y", p=index * slope + 0.5, observed=1)
+            step = CategoricalGibbsMetropolis([index], proposal="proportional", rng=SEED)
+        point, _ = step.step(model.initial_point())
+        assert point["index"] == expected
+
     def test_proposal_choice(self):
         with pytensor.config.change_flags(mode=fast_unstable_sampling_mode):
             _, model, _ = mv_simple()

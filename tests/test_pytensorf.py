@@ -320,18 +320,49 @@ class TestCompile:
 
         m.check_bounds = True
         with m:
-            assert np.all(compile([], bound)() == -np.inf)
+            assert np.isnan(compile([], bound)()).all()
 
-    def test_check_parameters_can_be_replaced_by_ninf(self):
+    def test_pregrad_preserves_original_assertion(self):
+        p = pt.scalar("p")
+        prob = pt.exp(pm.logp(pm.Bernoulli.dist(p=p), 1))
+        rewritten = rewrite_pregrad(prob)
+        assert np.isnan(rewritten.eval({p: 2.0}))
+        with pytest.raises(ParameterValueError):
+            prob.eval({p: 2.0})
+
+    @pytest.mark.parametrize("check_bounds", [True, False])
+    def test_parameter_check_before_grad(self, check_bounds):
+        with pm.Model(check_bounds=check_bounds) as model:
+            p = pm.Flat("p")
+            prob = pt.exp(pm.logp(pm.Bernoulli.dist(p=p), 1))
+            pm.Potential("prob", prob)
+
+        # Compile outside the model context. At zero, differentiating exp(log(p))
+        # before cancellation would give 0 / 0.
+        logp = model.compile_logp()
+        dlogp = model.compile_dlogp()
+        assert logp({"p": 0.0}) == 0
+        np.testing.assert_equal(dlogp({"p": 0.0}), [1.0])
+        if check_bounds:
+            assert np.isnan(logp({"p": 2.0}))
+        else:
+            assert logp({"p": 2.0}) == 2
+
+        value_grad = model.logp_dlogp_function(ravel_inputs=True)
+        value, grad = value_grad(np.array([2.0], dtype=pytensor.config.floatX))
+        np.testing.assert_equal(value, np.nan if check_bounds else 2.0)
+        np.testing.assert_equal(grad, dlogp({"p": 2.0}))
+
+    def test_check_parameters_can_be_replaced_by_nan(self):
         expr = pt.vector("expr", shape=(3,))
         cond = pt.ge(expr, 0)
 
-        final_expr = check_parameters(expr, cond, can_be_replaced_by_ninf=True)
+        final_expr = check_parameters(expr, cond, can_be_replaced_by_nan=True)
         fn = compile([expr], final_expr)
         np.testing.assert_array_equal(fn(expr=[1, 2, 3]), [1, 2, 3])
-        np.testing.assert_array_equal(fn(expr=[-1, 2, 3]), [-np.inf, -np.inf, -np.inf])
+        assert np.isnan(fn(expr=[-1, 2, 3])).all()
 
-        final_expr = check_parameters(expr, cond, msg="test", can_be_replaced_by_ninf=False)
+        final_expr = check_parameters(expr, cond, msg="test", can_be_replaced_by_nan=False)
         fn = compile([expr], final_expr)
         np.testing.assert_array_equal(fn(expr=[1, 2, 3]), [1, 2, 3])
         with pytest.raises(ParameterValueError, match="test"):

@@ -185,11 +185,11 @@ class CheckParameterValue(CheckAndRaise):
     Raises `ParameterValueError` if the check is not True.
     """
 
-    __props__ = ("msg", "exc_type", "can_be_replaced_by_ninf")
+    __props__ = ("msg", "exc_type", "can_be_replaced_by_nan")
 
-    def __init__(self, msg: str = "", can_be_replaced_by_ninf: bool = False):
+    def __init__(self, msg: str = "", can_be_replaced_by_nan: bool = False):
         super().__init__(ParameterValueError, msg)
-        self.can_be_replaced_by_ninf = can_be_replaced_by_ninf
+        self.can_be_replaced_by_nan = can_be_replaced_by_nan
 
     def __str__(self):
         """Return a string representation of the object."""
@@ -198,30 +198,21 @@ class CheckParameterValue(CheckAndRaise):
 
 @node_rewriter(tracks=[CheckParameterValue])
 def local_remove_check_parameter(fgraph, node):
-    """Rewrite that removes CheckParameterValue.
-
-    This is used when compile_rv_inplace
-    """
+    """Remove parameter assertions when the model disables bounds checks."""
     if isinstance(node.op, CheckParameterValue):
         return [node.inputs[0]]
 
 
 @node_rewriter(tracks=[CheckParameterValue])
-def local_check_parameter_to_ninf_switch(fgraph, node):
-    if not node.op.can_be_replaced_by_ninf:
+def local_check_parameter_to_nan_switch(fgraph, node):
+    """Invalid parameters make the distribution undefined, even under complementation."""
+    if not node.op.can_be_replaced_by_nan:
         return None
 
-    logp_expr, *logp_conds = node.inputs
-    if len(logp_conds) > 1:
-        logp_cond = pt.all(logp_conds)
-    else:
-        (logp_cond,) = logp_conds
-    out = pt.switch(logp_cond, logp_expr, -np.inf)
+    expr, *conditions = node.inputs
+    valid = conditions[0] if len(conditions) == 1 else pt.all(conditions)
+    out = pt.switch(valid, expr, np.asarray(np.nan, dtype=expr.dtype))
     out.name = node.op.msg
-
-    if out.dtype != node.outputs[0].dtype:
-        out = pt.cast(out, node.outputs[0].dtype)
-
     return [out]
 
 
@@ -232,8 +223,8 @@ pytensor.compile.optdb["canonicalize"].register(
 )
 
 pytensor.compile.optdb["canonicalize"].register(
-    "local_check_parameter_to_ninf_switch",
-    local_check_parameter_to_ninf_switch,
+    "local_check_parameter_to_nan_switch",
+    local_check_parameter_to_nan_switch,
     use_db_name_as_tag=False,
 )
 

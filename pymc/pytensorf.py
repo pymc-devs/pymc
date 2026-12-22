@@ -37,7 +37,7 @@ from pytensor.graph.basic import (
 from pytensor.graph.fg import FunctionGraph, Output
 from pytensor.graph.op import HasInnerGraph
 from pytensor.graph.replace import clone_replace
-from pytensor.graph.rewriting.basic import graph_rewriter
+from pytensor.graph.rewriting.basic import graph_rewriter, in2out
 from pytensor.graph.traversal import explicit_graph_inputs, graph_inputs, walk
 from pytensor.scalar.basic import Cast
 from pytensor.scan.op import Scan
@@ -46,7 +46,7 @@ from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.random.op import RandomVariable, RNGConsumerOp
 from pytensor.tensor.random.type import RandomType
 from pytensor.tensor.random.variable import RandomGeneratorSharedVariable
-from pytensor.tensor.rewriting.basic import topo_unconditional_constant_folding
+from pytensor.tensor.rewriting.basic import local_alloc_unary, topo_unconditional_constant_folding
 from pytensor.tensor.rewriting.shape import ShapeFeature
 from pytensor.tensor.sharedvar import SharedVariable
 from pytensor.tensor.subtensor import AdvancedIncSubtensor
@@ -933,6 +933,15 @@ def resolve_backend_compile_kwargs(backend: str | None, compile_kwargs: dict | N
     return compile_kwargs
 
 
+def _check_parameter_rewrite():
+    from pymc.model.core import BaseModel
+
+    model = BaseModel.get_context(error_if_none=False)
+    if model is not None and not model.check_bounds:
+        return "local_remove_check_parameter"
+    return "local_check_parameter_to_nan_switch"
+
+
 @overload
 def compile(
     inputs,
@@ -989,17 +998,14 @@ def compile(
     random_make_inplace
         Ensures that compiled functions containing random variables will produce new
         samples on each call.
-    local_check_parameter_to_ninf_switch
-        Replaces CheckParameterValue assertions is logp expressions with Switches
-        that return -inf in place of the assert.
+    local_check_parameter_to_nan_switch
+        Return NaN for invalid distribution parameters. Values outside
+        the support of a valid distribution still have log probability -inf.
 
     Optional rewrites
     -----------------
     local_remove_check_parameter
-        Replaces CheckParameterValue assertions is logp expressions. This is used
-        as an alteranative to the default local_check_parameter_to_ninf_switch whenenver
-        this function is called within a model context and the model `check_bounds` flag
-        is set to False.
+        Remove parameter checks when the current model has ``check_bounds=False``.
     """
     # Create an update mapping of RandomVariable's RNG so that it is automatically
     # updated after every function call
@@ -1016,20 +1022,8 @@ def compile(
         rngs = cast(list[SharedVariable], list(rng_updates))
         reseed_rngs(rngs, random_seed)
 
-    # If called inside a model context, see if check_bounds flag is set to False
-    try:
-        from pymc.model import modelcontext
-
-        model = modelcontext(None)
-        check_bounds = model.check_bounds
-    except TypeError:
-        check_bounds = True
-    check_parameter_opt = (
-        "local_check_parameter_to_ninf_switch" if check_bounds else "local_remove_check_parameter"
-    )
-
     mode = get_mode(mode)
-    opt_qry = mode.provided_optimizer.including("random_make_inplace", check_parameter_opt)
+    opt_qry = mode.provided_optimizer.including("random_make_inplace", _check_parameter_rewrite())
     mode = Mode(linker=mode.linker, optimizer=opt_qry)
     pytensor_function = pytensor.function(
         inputs,
@@ -1118,11 +1112,16 @@ def pregrad_inner_graphs(fgraph):
 
 
 def rewrite_pregrad(graph):
-    """Apply simplifying or stabilizing rewrites to graph that are safe to use pre-grad."""
+    """Simplify and stabilize a graph before differentiation, including parameter checks."""
     return rewrite_graph(
         graph,
-        include=("canonicalize", "stabilize"),
+        # Keep assertions in the original expression for callers using plain PyTensor.
+        clone=True,
+        include=("canonicalize", "stabilize", _check_parameter_rewrite()),
         exclude=("local_view_op",),
+        # Move unary ops inside resized distributions before stabilization. Otherwise
+        # Alloc can hide inverse pairs until specialization, after differentiation.
+        extra_rewrites=[(in2out(local_alloc_unary), 0.9)],
         custom_rewrite=pregrad_inner_graphs,
     )
 

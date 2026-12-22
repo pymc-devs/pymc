@@ -21,6 +21,7 @@ from rich.progress import TextColumn
 from rich.table import Column
 
 from pymc.blocking import RaveledVars, StatsType
+from pymc.exceptions import SamplingError
 from pymc.initial_point import PointType
 from pymc.model import modelcontext
 from pymc.pytensorf import compile, join_nonshared_inputs, make_shared_replacements
@@ -141,6 +142,8 @@ class Slice(ArrayStepShared):
         for i, wi in enumerate(self.w):
             # uniformly sample from 0 to p(q), but in log space
             y = logp(q) - self.rng.standard_exponential()
+            if not np.isfinite(y):
+                raise SamplingError("Slice requires a finite logp at the current point.")
 
             # Create initial interval
             ql[i] = q[i] - self.rng.uniform() * wi  # q[i] + r * w
@@ -166,7 +169,8 @@ class Slice(ArrayStepShared):
 
             cnt = 0
             q[i] = self.rng.uniform(ql[i], qr[i])
-            while y > logp(q):  # Changed leq to lt, to accommodate for locally flat posteriors
+            # A NaN proposal is outside the slice, just as when stepping out.
+            while not (y <= logp(q)):
                 # Sample uniformly from slice
                 if q[i] > q0_val[i]:
                     qr[i] = q[i]

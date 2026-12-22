@@ -88,6 +88,14 @@ class TestSMC:
         mu1d = np.abs(x).mean(axis=0)
         np.testing.assert_allclose(self.muref, mu1d, rtol=0.0, atol=0.03)
 
+    def test_invalid_parameter_gets_zero_weight(self):
+        with pm.Model():
+            p = pm.Normal("p", mu=0.5)
+            pm.Bernoulli("y", p=p, observed=1)
+            kernel = IMH(draws=2)
+        assert kernel.likelihood_logp_func(floatX([1.5])) == -np.inf
+        np.testing.assert_allclose(kernel.likelihood_logp_func(floatX([0.5])), np.log(0.5))
+
     def test_discrete_rounding_proposal(self):
         """
         Test that discrete variable values are automatically rounded

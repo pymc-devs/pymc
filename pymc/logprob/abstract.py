@@ -136,8 +136,7 @@ def _logccdf_helper(rv, value):
     try:
         logccdf = _logccdf(rv.owner.op, value, *rv.owner.inputs)
     except NotImplementedError:
-        logcdf = _logcdf_helper(rv, value)
-        logccdf = log1mexp(logcdf)
+        logccdf = log1mexp(_logcdf_helper(rv, value))
 
     if rv.name:
         logccdf.name = f"{rv.name}_logccdf"

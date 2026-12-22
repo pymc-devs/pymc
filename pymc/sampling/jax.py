@@ -48,6 +48,7 @@ from pymc.backends.arviz import (
 )
 from pymc.initial_point import StartDict
 from pymc.logprob.utils import CheckParameterValue
+from pymc.pytensorf import _check_parameter_rewrite
 from pymc.sampling.mcmc import _init_jitter
 from pymc.stats.convergence import log_warnings, run_convergence_checks
 from pymc.util import (
@@ -107,7 +108,7 @@ def get_jaxified_graph(
     graph = _replace_shared_variables(outputs) if outputs is not None else None
 
     fgraph = FunctionGraph(inputs=inputs, outputs=graph, clone=True)
-    mode.JAX.optimizer.rewrite(fgraph)
+    mode.JAX.including(_check_parameter_rewrite()).optimizer.rewrite(fgraph)
 
     # We now jaxify the optimized fgraph
     return jax_funcify(fgraph)
@@ -123,7 +124,8 @@ def get_jaxified_logp(model: Model, negative_logp: bool = True) -> Callable[[Arr
     model_logp = model.logp()
     if not negative_logp:
         model_logp = -model_logp
-    logp_fn = get_jaxified_graph(inputs=model.value_vars, outputs=[model_logp])
+    with model:
+        logp_fn = get_jaxified_graph(inputs=model.value_vars, outputs=[model_logp])
 
     def logp_fn_wrap(x: ArrayLike) -> jax.Array:
         return logp_fn(*x)[0]
@@ -139,7 +141,8 @@ def _get_log_likelihood(
 ) -> dict:
     """Compute log-likelihood for all observations."""
     elemwise_logp = model.logp(model.observed_RVs, sum=False)
-    jax_fn = get_jaxified_graph(inputs=model.value_vars, outputs=elemwise_logp)
+    with model:
+        jax_fn = get_jaxified_graph(inputs=model.value_vars, outputs=elemwise_logp)
     result = _postprocess_samples(
         jax_fn,
         samples,
@@ -680,7 +683,8 @@ def sample_jax_nuts(
     else:
         log_likelihood = None
 
-    jax_fn = get_jaxified_graph(inputs=model.value_vars, outputs=vars_to_sample)
+    with model:
+        jax_fn = get_jaxified_graph(inputs=model.value_vars, outputs=vars_to_sample)
     result = _postprocess_samples(
         jax_fn,
         raw_mcmc_samples,
