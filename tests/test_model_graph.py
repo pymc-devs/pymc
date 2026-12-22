@@ -36,6 +36,7 @@ from pymc.model_graph import (
     model_to_graphviz,
     model_to_mermaid,
     model_to_networkx,
+    random_variable_symbol,
 )
 
 
@@ -730,3 +731,89 @@ def test_plates_of_frozen_model() -> None:
             variables=[NodeInfo(var=frozen_model["x"], node_type=NodeType.FREE_RV)],
         ),
     ]
+
+
+def test_model_graph_distribution_labels():
+    import pymc.dims as pmd
+
+    with pm.Model() as model:
+        sigma = pm.HalfNormal("sigma")
+        nu = pm.InverseGamma("nu", 1, 1)
+        pm.StudentT("y", nu=nu, sigma=sigma, observed=[0.5, 1.0])
+        pm.MvNormal("mv", mu=np.zeros(2), cov=np.eye(2))
+        pm.LogNormal("ln", 0, 1)
+        pm.DiscreteUniform("du", 0, 5)
+        pm.Truncated("tn", pm.Normal.dist(0, 1), lower=0)
+        pm.Censored("cen", pm.Normal.dist(0, 1), lower=0, upper=1)
+
+    expected_labels = {
+        "sigma": "HalfNormal",
+        "nu": "InverseGamma",
+        "y": "StudentT",
+        "mv": "MultivariateNormal",
+        "ln": "LogNormal",
+        "du": "DiscreteUniform",
+        "tn": "TruncatedNormal",
+        "cen": "Censored",
+    }
+
+    with pm.Model(coords={"a": [0, 1], "b": [0, 1]}) as dims_model:
+        dsigma = pmd.HalfNormal("sigma")
+        dnu = pmd.InverseGamma("nu", 1, 1)
+        pmd.StudentT("y", nu=dnu, sigma=dsigma, dims="a")
+        pmd.LogNormal("ln", 0, 1, dims="a")
+        pmd.MvNormal(
+            "mv",
+            mu=pmd.as_xtensor([0, 0], dims="a"),
+            cov=pmd.as_xtensor(np.eye(2), dims=("a", "b")),
+            core_dims=("a", "b"),
+        )
+        pmd.Censored("cen", pmd.Normal.dist(0, 1), lower=0, upper=1, dims="a")
+
+    expected_dims_labels = {
+        "sigma": "HalfNormal",
+        "nu": "InverseGamma",
+        "y": "StudentT",
+        "ln": "LogNormal",
+        "mv": "MultivariateNormal",
+        "cen": "Censored",
+    }
+
+    for target_model, labels in ((model, expected_labels), (dims_model, expected_dims_labels)):
+        mermaid = model_to_mermaid(target_model)
+        nx_graph = model_to_networkx(target_model)
+        for name, dist_label in labels.items():
+            assert f"{name}([{name} ~ {dist_label}])" in mermaid
+            assert nx_graph.nodes[name]["label"] == f"{name}\n~\n{dist_label}"
+
+    pytest.importorskip("graphviz")
+    for target_model, labels in ((model, expected_labels), (dims_model, expected_dims_labels)):
+        gv_source = model_to_graphviz(target_model).source
+        for name, dist_label in labels.items():
+            assert f'label="{name}\n~\n{dist_label}"' in gv_source
+
+
+def test_random_variable_symbol_fallbacks():
+    from types import SimpleNamespace
+
+    class NamedNoPrintOp:
+        name = "my_dist"
+
+    class UnnamedNoPrintRV:
+        name = None
+
+    class UnknownPrintNamedOp:
+        name = "fallback_name"
+        _print_name = ("Unknown", r"\operatorname{Unknown}")
+
+    class UnknownPrintUnnamedRV:
+        name = None
+        _print_name = ("Unknown", r"\operatorname{Unknown}")
+
+    def _var(op):
+        return SimpleNamespace(owner=SimpleNamespace(op=op))
+
+    assert random_variable_symbol(_var(NamedNoPrintOp())) == "My_dist"
+    assert random_variable_symbol(_var(UnnamedNoPrintRV())) == "UnnamedNoPrint"
+    assert random_variable_symbol(_var(UnknownPrintNamedOp())) == "Fallback_name"
+    assert random_variable_symbol(_var(UnknownPrintUnnamedRV())) == "UnknownPrintUnnamed"

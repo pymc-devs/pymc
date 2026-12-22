@@ -123,7 +123,9 @@ def random_variable_symbol(var: Variable) -> str:
     """Get the symbol of the random variable."""
     op = var.owner.op
 
-    if name := getattr(op, "name", None):
+    if (print_name := getattr(op, "_print_name", None)) is not None and print_name[0] != "Unknown":
+        symbol = print_name[0]
+    elif name := getattr(op, "name", None):
         symbol = name[0].upper() + name[1:]
     else:
         symbol = op.__class__.__name__.removesuffix("RV")
