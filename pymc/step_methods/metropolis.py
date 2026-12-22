@@ -143,12 +143,7 @@ class MetropolisState(StepMethodState):
 
 
 def _ndim_supp(rv: Variable) -> int:
-    """The number of support dimensions of a model variable's distribution.
-
-    A ``pymc.dims`` variable is an ``XRV``, transposed when its core dims aren't the last ones,
-    and its ``core_dims`` name the support dimensions instead of counting them. Ops that say
-    neither are taken as multivariate.
-    """
+    """Return the number of support dimensions, defaulting to one if unknown."""
     node = rv.owner
     if isinstance(node.op, Transpose):
         node = node.inputs[0].owner
@@ -247,11 +242,8 @@ class Metropolis(ArrayStepShared):
         self.any_discrete = self.discrete.any()
         self.all_discrete = self.discrete.all()
 
-        # Metropolis will try to handle one batched dimension at a time This, however,
-        # is not safe for discrete multivariate distributions (looking at you Multinomial),
-        # due to high dependency among the support dimensions. For continuous multivariate
-        # distributions we assume they are being transformed in a way that makes each
-        # dimension semi-independent.
+        # Elementwise updates can violate support constraints of discrete
+        # multivariate distributions, e.g. the fixed sum of a Multinomial.
         is_scalar = len(initial_values_shape) == 1 and initial_values_shape[0] == ()
         self.elemwise_update = not (
             is_scalar
