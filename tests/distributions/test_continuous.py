@@ -769,6 +769,19 @@ class TestMatchesScipy:
             decimal=select_by_precision(float64=4, float32=3),
         )
 
+    def test_pareto_logcdf_near_lower_bound(self):
+        x, alpha, m = pt.scalars("x", "alpha", "m")
+        fn = pm.compile([x, alpha, m], logcdf(pm.Pareto.dist(alpha, m), x))
+        lower = floatX(10.0)
+        delta = np.spacing(lower)
+        # To first order, P(X <= m + delta) = alpha * delta / m.
+        npt.assert_allclose(
+            fn(lower + delta, 0.1, lower),
+            np.log(0.1 * delta / lower),
+        )
+        # Check P(X <= m) = 0 here because check_logcdf skips parameter-dependent bounds.
+        assert fn(lower, 0.1, lower) == -np.inf
+
     def test_pareto(self):
         check_logp(
             pm.Pareto,
