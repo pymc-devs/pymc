@@ -470,8 +470,9 @@ class TestMatchesScipy:
             (pm.Exponential, "lam", {}),
             (pm.Gamma, "beta", {"alpha": 2}),
             (pm.TruncatedNormal, "sigma", {"lower": 0.0, "upper": 2.0}),
+            (pm.TruncatedNormal, "sigma", {"upper": [2.0, np.inf]}),
         ],
-        ids=["scale", "rate", "gamma", "truncated_normal"],
+        ids=["scale", "rate", "gamma", "truncated_normal", "truncated_normal_mixed"],
     )
     def test_positive_scale_or_rate(self, dist, param, kwargs):
         scale = pt.scalar(param)
@@ -479,7 +480,7 @@ class TestMatchesScipy:
         fn = pm.compile([scale], [logp(rv, 1.0), logcdf(rv, 1.0), pm.logccdf(rv, 1.0)])
         quantile = pm.compile([scale], icdf(rv, 0.5))
         assert np.isfinite(fn(1.0)).all()
-        assert np.isfinite(quantile(1.0))
+        assert np.isfinite(quantile(1.0)).all()
         for invalid in [0.0, -1.0]:
             assert np.isnan(fn(invalid)).all()
             with pytest.raises(ParameterValueError):
@@ -1137,18 +1138,19 @@ class TestMatchesScipy:
         values = np.array([-2.0, -1.0, 0.0, 2.0, 3.0])
         np.testing.assert_allclose(fn(values), st.truncnorm.logcdf(values, -1, 2))
 
-    @pytest.mark.parametrize("side", ["lower", "upper"])
-    def test_truncated_normal_mixed_bounds(self, side):
-        # Only the first observation needs a normalization term.
-        sign = 1 if side == "upper" else -1
-        bounds = {side: sign * np.array([1.0, np.inf])}
-        sigma = pt.scalar("sigma")
-        rv = pm.TruncatedNormal.dist(sigma=sigma, **bounds)
+    @pytest.mark.parametrize("side, sign", [("lower", -1), ("upper", 1)])
+    def test_truncated_normal_mixed_bounds(self, side, sign):
+        mu, log_sigma = pt.scalars("mu", "log_sigma")
+        # Keep the support check in the graph during differentiation.
+        bound = pt.vector(side)
+        rv = pm.TruncatedNormal.dist(mu=mu, sigma=pt.exp(log_sigma), **{side: bound})
         logp = rewrite_pregrad(pm.logp(rv, sign * np.array([0.5, 2.0])).sum())
-        fn = pm.compile([sigma], [logp, pt.grad(logp, sigma)])
-        _, grad = fn(1.0)
-        npt.assert_allclose(grad, 2.25 + st.norm.pdf(1) / st.norm.cdf(1), rtol=1e-6)
-        assert np.isnan(fn(-1.0)[0])
+        fn = pm.compile([mu, log_sigma, bound], [logp, *pt.grad(logp, [mu, log_sigma])])
+
+        value, *grad = fn(0.0, 0.0, sign * floatX([1.0, np.inf]))
+        correction = st.norm.pdf(1) / st.norm.cdf(1)
+        npt.assert_allclose(value, st.norm.logpdf([0.5, 2.0]).sum() - st.norm.logcdf(1), rtol=1e-6)
+        npt.assert_allclose(grad, [sign * (2.5 + correction), 2.25 + correction], rtol=1e-6)
 
     def test_truncated_normal(self):
         def scipy_logp(value, mu, sigma, lower, upper):
