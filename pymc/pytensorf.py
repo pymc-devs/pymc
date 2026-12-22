@@ -52,7 +52,6 @@ from pytensor.tensor.sharedvar import SharedVariable
 from pytensor.tensor.subtensor import AdvancedIncSubtensor
 from pytensor.tensor.variable import TensorVariable
 from pytensor.utils import lazy_scipy_module
-from pytensor.xtensor.type import XTensorType, xtensor_shared
 
 from pymc.exceptions import NotConstantValueError
 from pymc.util import makeiter
@@ -470,17 +469,10 @@ def make_shared_replacements(point, vars, model):
     """
     vars_set = set(vars)
     return {
-        var: _shared_like(var, point[var.name], var.name + "_shared")
+        var: pytensor.shared(point[var.name], var.name + "_shared", shape=var.type.shape)
         for var in model.value_vars
         if var not in vars_set
     }
-
-
-def _shared_like(var: Variable, value: np.ndarray, name: str) -> SharedVariable:
-    """A shared variable of ``var``'s type, so it can stand in for ``var`` in its graphs."""
-    if isinstance(var.type, XTensorType):  # a pymc.dims variable keeps its dims
-        return xtensor_shared(value, name=name, shape=var.type.shape, dims=var.type.dims)
-    return pytensor.shared(value, name, shape=var.type.shape)
 
 
 def join_nonshared_inputs(
@@ -637,7 +629,8 @@ def join_nonshared_inputs(
         last_idx += arr_len
 
     if shared_inputs is not None:
-        replace.update(shared_inputs)
+        for var, shared in shared_inputs.items():
+            replace[var] = var.type.filter_variable(shared)
 
     new_outputs = [clone_replace(output, replace, rebuild_strict=False) for output in outputs]
     return new_outputs, joined_inputs

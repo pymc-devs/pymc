@@ -27,6 +27,7 @@ from pytensor.compile.builders import OpFromGraph
 from pytensor.graph.basic import Variable, equal_computations
 from pytensor.link.vm import VMLinker
 from pytensor.tensor.subtensor import AdvancedIncSubtensor
+from pytensor.xtensor import xtensor
 
 import pymc as pm
 
@@ -44,6 +45,7 @@ from pymc.pytensorf import (
     extract_obs_data,
     hessian,
     hessian_diag,
+    join_nonshared_inputs,
     make_shared_replacements,
     replace_rng_nodes,
     replace_vars_in_graphs,
@@ -103,6 +105,19 @@ class TestBroadcasting:
             test_model.test1.broadcastable
             == replacement[test_model.rvs_to_values[test_model.test1]].broadcastable
         )
+
+    def test_join_nonshared_inputs_preserves_shared_dims(self):
+        x = xtensor("x", dims=("row",))
+        y = xtensor("y", dims=("col",))
+        x_value = np.arange(2, dtype=x.dtype)
+        y_shared = shared(np.zeros(3, dtype=y.dtype))
+
+        [out], joined = join_nonshared_inputs({"x": x_value}, [x + y], [x], {y: y_shared})
+        assert out.dims == ("row", "col")
+
+        fn = pytensor.function([joined], out)
+        y_shared.set_value(np.arange(3, dtype=y.dtype))
+        npt.assert_array_equal(fn(x_value), [[0, 1, 2], [1, 2, 3]])
 
     def test_metropolis_sampling(self):
         """Check if the Metropolis sampler can handle broadcasting."""
