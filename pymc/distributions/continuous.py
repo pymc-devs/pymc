@@ -2191,17 +2191,10 @@ class Pareto(BoundedContinuous):
         )
 
     def logcdf(value, alpha, m):
-        arg = (m / value) ** alpha
-
-        res = pt.switch(
-            pt.le(value, m),
-            -np.inf,
-            pt.switch(
-                pt.le(arg, 1e-5),
-                pt.log1p(-arg),
-                pt.log(1 - arg),
-            ),
-        )
+        # log1p preserves precision near m. For extreme ratios where (value - m) / m
+        # overflows, log(value) - log(m) avoids overflow but loses precision near m.
+        log_ratio = pt.log1p((value - m) / m)
+        res = pt.switch(pt.le(value, m), -np.inf, pt.log1mexp(-alpha * log_ratio))
 
         return check_parameters(
             res,
