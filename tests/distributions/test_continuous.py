@@ -806,6 +806,17 @@ class TestMatchesScipy:
             decimal=select_by_precision(float64=4, float32=3),
         )
 
+    def test_pareto_censored_tail(self):
+        with pm.Model() as model:
+            alpha = pm.Flat("alpha")
+            limit = pm.Data("limit", 100.0)
+            pm.Censored("y", pm.Pareto.dist(alpha, m=1.0), lower=None, upper=limit, observed=limit)
+
+        # The survival probability 100**-200 underflows, but its log is finite.
+        point = {"alpha": 200.0}
+        npt.assert_allclose(model.compile_logp()(point), -200 * np.log(100))
+        npt.assert_allclose(model.compile_dlogp()(point), [-np.log(100)])
+
     def test_pareto(self):
         check_logp(
             pm.Pareto,
