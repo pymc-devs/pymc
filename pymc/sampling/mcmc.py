@@ -38,6 +38,7 @@ import pytensor.gradient as tg
 
 from pytensor.compile.mode import get_mode
 from pytensor.graph.basic import Variable
+from pytensor.graph.null_type import NullType
 from pytensor.link.jax.linker import JAXLinker
 from pytensor.link.numba.linker import NumbaLinker
 from rich.theme import Theme
@@ -78,6 +79,7 @@ from pymc.step_methods import NUTS, STEP_METHODS, CompoundStep
 from pymc.step_methods.arraystep import BlockedStep, PopulationArrayStepShared
 from pymc.step_methods.compound import flatten_steps
 from pymc.step_methods.hmc import quadpotential
+from pymc.tuning.starting import _find_MAP_point
 from pymc.util import (
     RandomSeed,
     RandomState,
@@ -317,31 +319,45 @@ def assign_step_methods(
                     )
             assigned_vars = assigned_vars.union(set(step.vars))
 
-    # Use competence classmethods to select step methods for remaining
-    # variables
-    methods_list: list[type[BlockedStep]] = list(methods or STEP_METHODS)
-    selected_steps: dict[type[BlockedStep], list] = {}
-    model_logp = model.logp()
-
-    for var in model.value_vars:
-        if var not in assigned_vars:
-            # determine if a gradient can be computed
-            has_gradient = getattr(var, "dtype") not in discrete_types
-            if has_gradient:
-                try:
-                    tg.grad(model_logp, var)  # type: ignore[arg-type]
-                except (NotImplementedError, tg.NullTypeGradError):
-                    has_gradient = False
-
-            # select the best method
-            rv_var = model.values_to_rvs[var]
-            selected = max(
-                methods_list,
-                key=lambda method, var=rv_var, has_gradient=has_gradient: method._competence(  # type: ignore[misc]
-                    var, has_gradient
-                ),
+    vars_to_assign = [var for var in model.value_vars if var not in assigned_vars]
+    vars_with_gradients: set[Variable] = set()
+    if cont_vars_to_assign := [
+        var for var in vars_to_assign if getattr(var, "dtype") not in discrete_types
+    ]:
+        model_logp: Variable = model.logp()  # type: ignore[assignment]
+        try:
+            grads: list[Variable] = tg.grad(  # type: ignore[assignment]
+                model_logp, cont_vars_to_assign, null_gradients="return"
             )
-            selected_steps.setdefault(selected, []).append(var)
+        except (NotImplementedError, tg.NullTypeGradError):
+            # A missing pullback can abort the batch before gradients are returned.
+            # Probe variables separately to recover those with gradients.
+            for var in cont_vars_to_assign:
+                try:
+                    tg.grad(model_logp, var)
+                except (NotImplementedError, tg.NullTypeGradError):
+                    continue
+                vars_with_gradients.add(var)
+        else:
+            vars_with_gradients = {
+                var
+                for var, grad in zip(cont_vars_to_assign, grads, strict=True)
+                if not isinstance(grad.type, NullType)
+            }
+
+    # Use competence classmethods to select step methods for remaining variables.
+    methods_list: list[type[BlockedStep]] = list(methods or STEP_METHODS)
+    selected_steps: dict[type[BlockedStep], list[Variable]] = {}
+    for var in vars_to_assign:
+        rv_var = model.values_to_rvs[var]
+        has_gradient = var in vars_with_gradients
+        selected = max(
+            methods_list,
+            key=lambda method, var=rv_var, has_gradient=has_gradient: method._competence(  # type: ignore[misc]
+                var, has_gradient
+            ),
+        )
+        selected_steps.setdefault(selected, []).append(var)
 
     return provided_steps, selected_steps
 
@@ -390,10 +406,20 @@ def _sample_external_nuts(
     idata_kwargs: dict | None,
     **kwargs,
 ):
-    # Shallow copy dicts so we can safely matute them below
+    if kwargs:
+        raise TypeError(
+            f"Unexpected keyword arguments for {sampler}: {', '.join(sorted(kwargs))}. "
+            "Pass sampler options in nuts={...}."
+        )
+
+    # Shallow copy dicts so we can safely mutate them below
     nuts_kwargs = nuts_kwargs.copy()
     compile_kwargs = compile_kwargs.copy()
     idata_kwargs = {} if idata_kwargs is None else idata_kwargs.copy()
+
+    target_accept = nuts_kwargs.get("target_accept")
+    if target_accept is not None and not 0 < target_accept < 1:
+        raise ValueError(f"target_accept must be in (0, 1), got {target_accept}")
 
     if "backend" in nuts_kwargs:
         warnings.warn(
@@ -673,7 +699,7 @@ def sample(
     random_seed : int, array-like of int, or Generator, optional
         Random seed(s) used by the sampling steps. Each step will create its own
         :py:class:`~numpy.random.Generator` object to make its random draws in a way that is
-        indepedent from all other steppers and all other chains.
+        independent from all other steppers and all other chains.
         A ``TypeError`` will be raised if a legacy :py:class:`~numpy.random.RandomState` object is passed.
         We no longer support ``RandomState`` objects because their seeding mechanism does not allow
         easy spawning of new independent random streams that are needed by the step methods.
@@ -689,6 +715,9 @@ def sample(
                 are also displayed.
 
             If True, the default is "split+stats" is used.
+    progressbar_theme : rich.theme.Theme or str, optional
+        Style of the progress bar. A ``Theme`` styles the terminal progress bar, and a string is
+        used as CSS for the progress bar in marimo notebooks.
     quiet : bool, default False
         If True, suppress all logging output and progress bars during sampling.
         This is useful when sampling in loops or when no output is desired.
@@ -722,8 +751,8 @@ def sample(
         Only applicable to the pymc nuts sampler.
     jitter_max_retries : int
         Maximum number of repeated attempts (per chain) at creating an initial matrix with uniform
-        jitter that yields a finite probability. This applies to ``jitter+adapt_diag`` and
-        ``jitter+adapt_full`` init methods.
+        jitter that yields a finite probability. This applies to ``jitter+adapt_diag``,
+        ``jitter+adapt_full`` and ``jitter+map`` init methods.
     n_init : int
         Number of iterations of initializer. Only works for 'ADVI' init methods.
     trace : backend, optional
@@ -865,10 +894,7 @@ def sample(
             raise ValueError(
                 "`target_accept` was defined twice. Please specify it either as a direct keyword argument or in the `nuts` kwarg."
             )
-        if "nuts" in kwargs:
-            kwargs["nuts"]["target_accept"] = kwargs.pop("target_accept")
-        else:
-            kwargs["nuts"] = {"target_accept": kwargs.pop("target_accept")}
+        kwargs["nuts"] = {**kwargs.get("nuts", {}), "target_accept": kwargs.pop("target_accept")}
     if isinstance(trace, list):
         raise ValueError("Please use `var_names` keyword argument for partial traces.")
 
@@ -1263,10 +1289,10 @@ def _sample_return(
         traces.sampling_time = t_sampling
 
         # Compute number of actual draws per chain
-        total_draws_per_chain = traces._sampling_state.draw_idx[:]
+        total_draws_per_chain = traces._sampling_state["draw_idx"][:]
         n_chains = len(traces.straces)
         desired_tune = traces.tuning_steps
-        desired_draw = len(traces.posterior.draw)
+        desired_draw = traces.posterior["draw"].shape[0]
         tuning_steps_per_chain = np.clip(total_draws_per_chain, 0, desired_tune)
         draws_per_chain = total_draws_per_chain - tuning_steps_per_chain
 
@@ -1297,8 +1323,6 @@ def _sample_return(
 
             if compute_convergence_checks:
                 warns = run_convergence_checks(idata, model)
-                for warn in warns:
-                    traces._sampling_state.global_warnings.append(np.array([warn]))
                 if not quiet:
                     log_warnings(warns)
 
@@ -1546,8 +1570,6 @@ def _iter_sample(
     step.setup_chain(rng, tune, draws - tune)
 
     point = start
-    if isinstance(trace, _ZarrChainBase):
-        trace.link_stepper(step)
 
     try:
         step.tune = bool(tune)
@@ -1571,15 +1593,7 @@ def _iter_sample(
 
             yield stats
 
-    except (KeyboardInterrupt, BaseException):
-        if isinstance(trace, _ZarrChainBase):
-            trace.record_sampling_state(step=step)
-        trace.close()
-        raise
-
-    else:
-        if isinstance(trace, _ZarrChainBase):
-            trace.record_sampling_state(step=step)
+    finally:
         trace.close()
 
 
@@ -1645,7 +1659,7 @@ def _mp_sample(
 
         if isinstance(traces[0]._posterior.store, MemoryStore):  # type: ignore[attr-defined]
             warnings.warn(
-                "Parallel sampling with MemoryStore zarr store wont write the processes "
+                "Parallel sampling with MemoryStore zarr store won't write the processes "
                 "step method sampling state. If you wish to be able to access the step "
                 "method sampling state, please use a different storage backend, e.g. "
                 "DirectoryStore or ZipStore"
@@ -1700,7 +1714,7 @@ def _init_jitter(
     jitter_max_retries: int,
     logp_fn: Callable[[PointType], np.ndarray] | None = None,
 ) -> list[PointType]:
-    """Apply a uniform jitter in [-1, 1] to the test value as starting point in each chain.
+    """Apply a uniform jitter in [-1, 1] to the initial point as starting point in each chain.
 
     ``model.check_start_vals`` is used to test whether the jittered starting
     values produce a finite log probability. Invalid values are resampled
@@ -1786,10 +1800,10 @@ def init_nuts(
           Currently, this is ``jitter+adapt_diag``, but this can change in the future. If you
           depend on the exact behaviour, choose an initialization method explicitly.
         * adapt_diag: Start with a identity mass matrix and then adapt a diagonal based on the
-          variance of the tuning samples. All chains use the test value (usually the prior mean)
+          variance of the tuning samples. All chains use the initial point (usually the prior mean)
           as starting point.
-        * jitter+adapt_diag: Same as ``adapt_diag``, but use test value plus a uniform jitter in
-          [-1, 1] as starting point in each chain.
+        * jitter+adapt_diag: Same as ``adapt_diag``, but use the initial point plus a uniform
+          jitter in [-1, 1] as starting point in each chain.
         * jitter+adapt_diag_grad:
           An experimental initialization method that uses information from gradients and samples
           during tuning.
@@ -1797,11 +1811,14 @@ def init_nuts(
           sample variance of the tuning samples.
         * advi: Run ADVI to estimate posterior mean and diagonal mass matrix.
         * advi_map: Initialize ADVI with MAP and use MAP as starting point.
-        * map: Use the MAP as starting point. This is discouraged.
+        * map: Use the MAP, searched for from the model's initial point, as starting point.
+          This is discouraged.
+        * jitter+map: Same as ``map``, but search from the initial point plus a uniform jitter
+          in [-1, 1].
         * adapt_full: Adapt a dense mass matrix using the sample covariances. All chains use the
-          test value (usually the prior mean) as starting point.
-        * jitter+adapt_full: Same as ``adapt_full``, but use test value plus a uniform jitter in
-          [-1, 1] as starting point in each chain.
+          initial point (usually the prior mean) as starting point.
+        * jitter+adapt_full: Same as ``adapt_full``, but use the initial point plus a uniform
+          jitter in [-1, 1] as starting point in each chain.
 
     chains : int
         Number of jobs to start.
@@ -1817,8 +1834,8 @@ def init_nuts(
         Whether or not to display a progressbar for advi sampling.
     jitter_max_retries : int
         Maximum number of repeated attempts (per chain) at creating an initial matrix with uniform jitter
-        that yields a finite probability. This applies to ``jitter+adapt_diag`` and ``jitter+adapt_full``
-        init methods.
+        that yields a finite probability. This applies to ``jitter+adapt_diag``, ``jitter+adapt_full``
+        and ``jitter+map`` init methods.
     **kwargs : keyword arguments
         Extra keyword arguments are forwarded to pymc.NUTS.
 
@@ -1879,6 +1896,8 @@ def init_nuts(
     )
 
     apoints = [DictToArrayBijection.map(point) for point in initial_points]
+    # MAP-based inits run a single search, from the first chain's initvals if given per chain
+    map_initvals = initvals if initvals is None or isinstance(initvals, dict) else initvals[0]
     apoints_data = [apoint.data for apoint in apoints]
     potential: quadpotential.QuadPotential
 
@@ -1958,7 +1977,15 @@ def init_nuts(
         cov = approx.std.eval() ** 2
         potential = quadpotential.QuadPotentialDiag(cov, rng=random_seed_list[0])
     elif init == "advi_map":
-        start = pm.find_MAP(include_transformed=True, seed=random_seed_list[0])
+        start = _find_MAP_point(
+            model=model,
+            initvals=map_initvals,
+            jitter=False,
+            jitter_max_retries=jitter_max_retries,
+            random_seed=random_seed_list[0],
+            progressbar=progressbar and not quiet,
+            compile_kwargs=compile_kwargs,
+        )
         approx = pm.MeanField(model=model, start=start)
         pm.fit(
             random_seed=random_seed_list[0],
@@ -1978,8 +2005,16 @@ def init_nuts(
         ]
         cov = approx.std.eval() ** 2
         potential = quadpotential.QuadPotentialDiag(cov, rng=random_seed_list[0])
-    elif init == "map":
-        start = pm.find_MAP(include_transformed=True, seed=random_seed_list[0])
+    elif init in ("map", "jitter+map"):
+        start = _find_MAP_point(
+            model=model,
+            initvals=map_initvals,
+            jitter=init == "jitter+map",
+            jitter_max_retries=jitter_max_retries,
+            random_seed=random_seed_list[0],
+            progressbar=progressbar and not quiet,
+            compile_kwargs=compile_kwargs,
+        )
         cov = -pm.find_hessian(point=start, negate_output=False)
         initial_points = [start] * chains
         potential = quadpotential.QuadPotentialFull(cov, rng=random_seed_list[0])

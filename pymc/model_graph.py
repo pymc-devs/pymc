@@ -21,12 +21,14 @@ from os import path
 from typing import Any, cast
 
 from pytensor import function
-from pytensor.graph.basic import Variable
+from pytensor.compile import SharedVariable
+from pytensor.graph.basic import Constant, Variable
 from pytensor.graph.traversal import ancestors, walk
 from pytensor.tensor.shape import Shape
+from pytensor.tensor.variable import TensorVariable
 
 from pymc.model.core import modelcontext
-from pymc.pytensorf import _cheap_eval_mode
+from pymc.pytensorf import _cheap_eval_mode, resolve_shapes
 from pymc.util import get_default_varnames, get_var_name
 
 __all__ = (
@@ -71,10 +73,6 @@ def create_plate_label_with_dim_length(
         f"{dname} ({dlen})" if dname else f"{dlen}"
         for (dname, dlen) in zip(dim_info.names, dim_info.lengths)
     )
-
-
-def fast_eval(var):
-    return function([], var, mode=_cheap_eval_mode)()
 
 
 class NodeType(str, Enum):
@@ -339,38 +337,60 @@ class ModelGraph:
         """
         plates = defaultdict(set)
 
-        # TODO: Evaluate all RV shapes at once
-        #       This should help find discrepancies, and
-        #       avoids unnecessary function compiles for determining labels.
-        dim_lengths: dict[str, int] = {
-            dim_name: fast_eval(value).item() for dim_name, value in self.model.dim_lengths.items()
-        }
-        var_shapes: dict[str, tuple[int, ...]] = {
-            var_name: tuple(map(int, fast_eval(self.model[var_name].shape)))
-            for var_name in self.vars_to_plot(var_names)
-        }
+        model_dim_lengths = self.model.dim_lengths
+        named_vars_to_dims = self.model.named_vars_to_dims
+        plot_names = self.vars_to_plot(var_names)
 
-        for var_name in self.vars_to_plot(var_names):
-            shape: tuple[int, ...] = var_shapes[var_name]
-            if var_name in self.model.named_vars_to_dims:
-                # The RV is associated with `dims` information.
-                names = []
-                lengths = []
-                for d, dname in enumerate(self.model.named_vars_to_dims[var_name]):
-                    names.append(dname)
-                    lengths.append(dim_lengths.get(dname, shape[d]))
+        var_dim_names: dict[str, tuple[str | None, ...]] = {}
+        var_lengths: dict[str, list[int | TensorVariable]] = {}
+        for var_name in plot_names:
+            model_var = self.model[var_name]
+            dim_names = tuple(named_vars_to_dims.get(var_name, (None,) * model_var.type.ndim))
 
-                dim_info = DimInfo(
-                    names=tuple(names),
-                    lengths=tuple(lengths),
-                )
+            lengths: list[int | TensorVariable] = []
+            for axis, (dim_name, static_length) in enumerate(
+                zip(dim_names, model_var.type.shape, strict=True)
+            ):
+                if dim_name in model_dim_lengths:
+                    lengths.append(model_dim_lengths[dim_name])
+                elif static_length is not None:
+                    lengths.append(static_length)
+                else:
+                    lengths.append(model_var.shape[axis])
+
+            var_dim_names[var_name] = dim_names
+            var_lengths[var_name] = lengths
+
+        symbolic_lengths = dict.fromkeys(
+            length
+            for lengths in var_lengths.values()
+            for length in lengths
+            if isinstance(length, Variable)
+        )
+        evaluated_lengths: dict[TensorVariable, int] = {}
+        lengths_to_compile: list[TensorVariable] = []
+        for length in symbolic_lengths:
+            if isinstance(length, SharedVariable):
+                evaluated_lengths[length] = int(length.get_value(borrow=True))
+            elif isinstance(length, Constant):
+                evaluated_lengths[length] = int(length.data)
             else:
-                # The RV has no `dims` information.
-                dim_size = len(shape)
-                dim_info = DimInfo(
-                    names=tuple([None] * dim_size),
-                    lengths=tuple(shape),
-                )
+                lengths_to_compile.append(length)
+
+        if lengths_to_compile:
+            # Shapes are resolved to depend on the inputs of each variable, because computing the
+            # variable itself is slow and fails for variables that cannot be drawn, like Flat.
+            values = function([], list(resolve_shapes(lengths_to_compile)), mode=_cheap_eval_mode)()
+            evaluated_lengths.update(zip(lengths_to_compile, map(int, values), strict=True))
+
+        for var_name in plot_names:
+            dim_info = DimInfo(
+                names=var_dim_names[var_name],
+                lengths=tuple(
+                    evaluated_lengths[length] if isinstance(length, Variable) else length
+                    for length in var_lengths[var_name]
+                ),
+            )
 
             v = self.model[var_name]
             node_type = get_node_type(var_name, self.model)

@@ -23,6 +23,7 @@ import pytest
 from pytensor.compile.mode import Mode
 
 import pymc as pm
+import pymc.dims as pmd
 
 from pymc.step_methods.metropolis import (
     BinaryGibbsMetropolis,
@@ -150,6 +151,26 @@ class TestMetropolis:
             with pytensor.config.change_flags(mode=fast_unstable_sampling_mode):
                 step = pm.Metropolis([batched_dist], rng=SEED)
                 assert not step.elemwise_update
+
+    def test_elemwise_update_of_dims_variables(self):
+        # pymc.dims variables name their core dims; with scalar support they update elementwise
+        # (one block, as without blocked=True each step would hold the others as shared inputs)
+        coords = {"i": range(3), "k": range(2)}
+        p = pmd.math.as_xtensor(np.full((3, 2), 0.5), dims=("i", "k"))
+        with pm.Model(coords=coords):
+            pmd.Poisson("x", 3, dims="i")
+            pmd.Categorical("c", p=p, core_dims="k")
+            with pytensor.config.change_flags(mode=fast_unstable_sampling_mode):
+                assert pm.Metropolis(blocked=True, rng=SEED).elemwise_update
+
+        # A multivariate one updates jointly next to a discrete one, also when it is transposed
+        mu = pmd.math.as_xtensor(np.zeros((2, 3)), dims=("k", "i"))
+        cov = pmd.math.as_xtensor(np.eye(2), dims=("k", "k2"))
+        with pm.Model(coords=coords):
+            pmd.Poisson("x", 3, dims="i")
+            pmd.MvNormal("y", mu=mu, cov=cov, core_dims=("k", "k2"), dims=("k", "i"))
+            with pytensor.config.change_flags(mode=fast_unstable_sampling_mode):
+                assert not pm.Metropolis(blocked=True, rng=SEED).elemwise_update
 
 
 class TestDEMetropolis:

@@ -53,6 +53,12 @@ logger = logging.getLogger(__name__)
 
 
 class ParallelSamplingError(Exception):
+    """A sampling worker failed.
+
+    If the worker sent an exception, ``__cause__`` holds that exception.
+    Its own ``__cause__`` contains the formatted traceback from the worker.
+    """
+
     def __init__(self, message, chain):
         super().__init__(message)
         self._chain = chain
@@ -97,16 +103,9 @@ def _initialize_multiprocessing_context(
     if mp_ctx is None or isinstance(mp_ctx, str):
         # Closes issue https://github.com/pymc-devs/pymc/issues/3849
         # Related issue https://github.com/pymc-devs/pymc/issues/5339
+        # Forked workers crash in Apple's Accelerate BLAS on Apple silicon (#8372, #8377)
         if mp_ctx is None and platform.system() == "Darwin":
-            if platform.processor() == "arm":
-                mp_ctx = "fork"
-                if not quiet:
-                    logger.debug(
-                        "mp_ctx is set to 'fork' for MacOS with ARM architecture. "
-                        + "This might cause unexpected behavior with JAX, which is inherently multithreaded."
-                    )
-            else:
-                mp_ctx = "forkserver"
+            mp_ctx = "spawn" if platform.processor() == "arm" else "forkserver"
 
         mp_ctx = multiprocessing.get_context(mp_ctx)
 
@@ -207,7 +206,6 @@ class _Process:
                 # We do not create this in __init__, as pickling this
                 # would destroy the shared memory.
                 self._unpickle_step_method()
-                self._link_step_to_zarrchain()
                 self._point = self._make_numpy_refs()
                 self._start_loop()
             except KeyboardInterrupt:
@@ -220,10 +218,6 @@ class _Process:
                 self._wait_for_abortion()
             finally:
                 self._msg_pipe.close()
-
-    def _link_step_to_zarrchain(self):
-        if self._zarr_recording:
-            self._zarr_chain.link_stepper(self._step_method)
 
     def _wait_for_abortion(self):
         while True:
@@ -406,6 +400,12 @@ class ProcessAdapter:
         self._send("start")
 
     def write_next(self):
+        """Ask the worker to write its next draw to shared memory.
+
+        Copy any values you need before calling this method. Existing views still
+        point to the buffer the worker overwrites. Access through ``shared_point_view``
+        resumes when ``recv_draw`` receives the next draw from this worker.
+        """
         self._readable = False
         self._send("write_next")
 
@@ -420,6 +420,12 @@ class ProcessAdapter:
 
     @staticmethod
     def recv_draw(processes, timeout=3600):
+        """Wait for a draw and return ``(worker, is_last, draw_idx, tuning, stats)``.
+
+        The point is in ``worker.shared_point_view``, not in the tuple. Copy any
+        values you need to keep before calling ``worker.write_next()`` or
+        ``worker.abort()``.
+        """
         if not processes:
             raise ValueError("No processes.")
         pipes = [proc._msg_pipe for proc in processes]

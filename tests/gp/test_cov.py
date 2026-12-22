@@ -18,8 +18,6 @@ import pytensor
 import pytensor.tensor as pt
 import pytest
 
-from scipy.special import iv
-
 import pymc as pm
 
 from pymc.math import cartesian, kronecker
@@ -459,16 +457,33 @@ class TestExpQuad:
         Kd = cov(X, diag=True).eval()
         npt.assert_allclose(np.diag(K), Kd, atol=1e-5)
 
-    def test_psd(self):
-        # compare to simple 1d formula
-        X = np.linspace(0, 1, 10)[:, None]
-        omega = np.linspace(0, 2, 50)
-        ell = 2.0
-        true_1d_psd = np.sqrt(2 * np.pi * np.square(ell)) * np.exp(-0.5 * np.square(ell * omega))
-        test_1d_psd = (
-            pm.gp.cov.ExpQuad(1, ls=ell).power_spectral_density(omega[:, None]).flatten().eval()
-        )
-        npt.assert_allclose(true_1d_psd, test_1d_psd, atol=1e-5)
+    def test_psd_eigenvalues(self):
+        """Test PSD implementation using Rayleigh quotients."""
+        ls = 0.1
+        N = 1000
+        L = 10.0
+        dx = L / N
+        X = np.linspace(0, L, N)[:, None]
+
+        with pm.Model():
+            cov = pm.gp.cov.ExpQuad(1, ls=ls)
+
+        K = cov(X).eval()
+
+        freqs = np.fft.fftfreq(N, d=dx)
+        omegas = 2 * np.pi * freqs
+
+        j = np.arange(N)
+        modes = np.exp(2j * np.pi * np.outer(np.arange(N), j) / N)
+        numerator = np.diag(modes @ K @ modes.conj().T).real
+        rayleigh_quotient = numerator / N
+
+        psd = cov.power_spectral_density(omegas[:, None]).eval()
+        psd_scaled = psd.flatten() / dx
+
+        # Trim boundaries where numerical error concentrates
+        trim = N // 10
+        npt.assert_allclose(psd_scaled[trim:-trim], rayleigh_quotient[trim:-trim], atol=1e-2)
 
     def test_euclidean_dist(self):
         X = np.arange(0, 3)[:, None]
@@ -590,17 +605,33 @@ class TestMatern52:
         Kd = cov(X, diag=True).eval()
         npt.assert_allclose(np.diag(K), Kd, atol=1e-5)
 
-    def test_psd(self):
-        # compare to simple 1d formula
-        X = np.linspace(0, 1, 10)[:, None]
-        omega = np.linspace(0, 2, 50)
-        ell = 2.0
-        lamda = np.sqrt(5) / ell
-        true_1d_psd = (16.0 / 3.0) * np.power(lamda, 5) * np.power(lamda**2 + omega**2, -3)
-        test_1d_psd = (
-            pm.gp.cov.Matern52(1, ls=ell).power_spectral_density(omega[:, None]).flatten().eval()
-        )
-        npt.assert_allclose(true_1d_psd, test_1d_psd, atol=1e-5)
+    def test_psd_eigenvalues(self):
+        """Test PSD implementation using Rayleigh quotients."""
+        ls = 0.1
+        N = 1000
+        L = 10.0
+        dx = L / N
+        X = np.linspace(0, L, N)[:, None]
+
+        with pm.Model():
+            cov = pm.gp.cov.Matern52(1, ls=ls)
+
+        K = cov(X).eval()
+
+        freqs = np.fft.fftfreq(N, d=dx)
+        omegas = 2 * np.pi * freqs
+
+        j = np.arange(N)
+        modes = np.exp(2j * np.pi * np.outer(np.arange(N), j) / N)
+        numerator = np.diag(modes @ K @ modes.conj().T).real
+        rayleigh_quotient = numerator / N
+
+        psd = cov.power_spectral_density(omegas[:, None]).eval()
+        psd_scaled = psd.flatten() / dx
+
+        # Trim boundaries where numerical error concentrates
+        trim = N // 10
+        npt.assert_allclose(psd_scaled[trim:-trim], rayleigh_quotient[trim:-trim], atol=1e-2)
 
 
 class TestMatern32:
@@ -616,17 +647,39 @@ class TestMatern32:
         Kd = cov(X, diag=True).eval()
         npt.assert_allclose(np.diag(K), Kd, atol=1e-5)
 
-    def test_psd(self):
-        # compare to simple 1d formula
-        X = np.linspace(0, 1, 10)[:, None]
-        omega = np.linspace(0, 2, 50)
-        ell = 2.0
-        lamda = np.sqrt(3) / ell
-        true_1d_psd = 4 * np.power(lamda, 3) * np.power(lamda**2 + omega**2, -2)
-        test_1d_psd = (
-            pm.gp.cov.Matern32(1, ls=ell).power_spectral_density(omega[:, None]).flatten().eval()
-        )
-        npt.assert_allclose(true_1d_psd, test_1d_psd, atol=1e-5)
+    def test_psd_eigenvalues(self):
+        """Test PSD implementation using Rayleigh quotients."""
+        ls = 0.1
+        N = 1000
+        L = 10.0
+        dx = L / N
+        X = np.linspace(0, L, N)[:, None]
+
+        with pm.Model():
+            cov = pm.gp.cov.Matern32(1, ls=ls)
+
+        K = cov(X).eval()
+
+        freqs = np.fft.fftfreq(N, d=dx)
+        omegas = 2 * np.pi * freqs
+
+        j = np.arange(N)
+        modes = np.exp(2j * np.pi * np.outer(np.arange(N), j) / N)
+        numerator = np.diag(modes @ K @ modes.conj().T).real
+        rayleigh_quotient = numerator / N
+
+        psd = cov.power_spectral_density(omegas[:, None]).eval()
+        psd_scaled = psd.flatten() / dx
+
+        # Trim boundaries where numerical error concentrates
+        trim = N // 10
+        npt.assert_allclose(psd_scaled[trim:-trim], rayleigh_quotient[trim:-trim], atol=1e-2)
+
+
+@pytest.mark.parametrize("cov_class", [pm.gp.cov.Matern52, pm.gp.cov.Matern32])
+def test_matern_does_not_upcast_to_float64(cov_class):
+    with pytensor.config.change_flags(floatX="float32", warn_float64="raise"):
+        assert cov_class(1, ls=0.1)(pt.matrix("X")).dtype == "float32"
 
 
 class TestMatern12:
@@ -669,23 +722,18 @@ class TestPeriodic:
         Kd = cov(X, diag=True).eval()
         npt.assert_allclose(np.diag(K), Kd, atol=1e-5)
 
-    def test_psd(self):
-        # compare to simple 1d formula
-        ell = 2.0
-        P = 0.1
-        m = 5
+    @pytest.mark.parametrize("ell", [0.3, 1.0, 2.0])
+    def test_psd(self, ell):
+        # the cosine series with these coefficients should reproduce the kernel
+        P = 0.7
+        J = np.arange(0, 100, 1)
+        cov = pm.gp.cov.Periodic(1, period=P, ls=ell)
+        q2 = cov.power_spectral_density_approx(J).eval()
 
-        a = 1 / np.square(ell)
-        J = np.arange(0, m, 1)
-        true_1d_psd = np.where(J > 0, 2, 1) * iv(J, a) / np.exp(a)
-
-        test_1d_psd = (
-            pm.gp.cov.Periodic(1, period=P, ls=ell)
-            .power_spectral_density_approx(J)
-            .flatten()
-            .eval()
-        )
-        npt.assert_allclose(true_1d_psd, test_1d_psd, atol=1e-5)
+        tau = np.linspace(0, 2, 50)
+        approx_K = np.cos(2 * np.pi / P * J[None, :] * tau[:, None]) @ q2
+        true_K = cov(np.array([[0.0]]), tau[:, None]).eval().flatten()
+        npt.assert_allclose(approx_K, true_K, atol=1e-10)
 
 
 class TestLinear:

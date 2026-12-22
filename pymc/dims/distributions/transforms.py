@@ -18,6 +18,7 @@ import pytensor.xtensor as ptx
 from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.type import XTensorConstant
 
+from pymc.distributions.transforms import CholeskyCorrTransform as TensorCholeskyCorrTransform
 from pymc.logprob.transforms import Transform
 
 
@@ -56,6 +57,19 @@ class LogOddsTransform(DimTransform):
 
 
 log_odds_transform = LogOddsTransform()
+
+
+class CircularTransform(DimTransform):
+    name = "circular"
+
+    def forward(self, value, *inputs):
+        return value
+
+    def backward(self, value, *inputs):
+        return ptx.math.arctan2(ptx.math.sin(value), ptx.math.cos(value))
+
+    def log_jac_det(self, value, *inputs):
+        return ptx.zeros_like(value)
 
 
 class IntervalTransform(DimTransform):
@@ -204,3 +218,43 @@ class ZeroSumTransform(DimTransform):
 
     def log_jac_det(self, value, *rv_inputs):
         return as_xtensor(0.0).broadcast_like(value, exclude=self.dims)
+
+
+class CholeskyCorrTransform(DimTransform):
+    """Map the Cholesky factor of a correlation matrix, on two core dims, to an unconstrained vector.
+
+    Wraps :class:`pymc.distributions.transforms.CholeskyCorrTransform`. The unconstrained vector,
+    of length ``n * (n - 1) / 2``, lives on a new dim named ``f"{d0}_{d1}_cholesky_corr__"``.
+    """
+
+    name = "cholesky_corr"
+
+    def __init__(self, dims: tuple[str, str]):
+        self.dims = tuple(dims)
+        self.free_dim = f"{'_'.join(self.dims)}_cholesky_corr__"
+
+    def forward(self, value, *inputs):
+        batch_dims = tuple(d for d in value.dims if d not in self.dims)
+        transform = TensorCholeskyCorrTransform(value.sizes[self.dims[0]])
+        free = transform.forward(value.transpose(*batch_dims, *self.dims).values)
+        return as_xtensor(free, dims=(*batch_dims, self.free_dim))
+
+    def _tensor_transform_and_free(self, value):
+        batch_dims = tuple(d for d in value.dims if d != self.free_dim)
+        # n is read from the shape, not stored, so cloned models with resized dims stay valid.
+        # Invert m = n * (n - 1) / 2 (same as numpyro's vec_to_tril_matrix)
+        m = value.sizes[self.free_dim]
+        n = ((1 + pt.sqrt(1 + 8 * m)) / 2).round().astype("int64")
+        free = value.transpose(*batch_dims, self.free_dim).values
+        return batch_dims, TensorCholeskyCorrTransform(n), free
+
+    def backward(self, value, *inputs):
+        batch_dims, transform, free = self._tensor_transform_and_free(value)
+        return as_xtensor(transform.backward(free), dims=(*batch_dims, *self.dims))
+
+    def log_jac_det(self, value, *inputs):
+        batch_dims, transform, free = self._tensor_transform_and_free(value)
+        return as_xtensor(transform.log_jac_det(free), dims=batch_dims)
+
+
+circular = CircularTransform()

@@ -87,6 +87,32 @@ def convert_observed_data(data) -> np.ndarray | Variable:
 
 
 def convert_data(data) -> np.ndarray | Variable:
+    """Convert user data to an array or PyTensor variable with a PyMC dtype.
+
+    Parameters
+    ----------
+    data : array_like, pandas object, scipy sparse matrix or Variable
+        Data to convert. Nulls in pandas objects and NaNs in numpy arrays become masked
+        entries. Variables and sparse matrices are never masked.
+
+    Returns
+    -------
+    converted : ndarray, MaskedArray, sparse matrix or Variable
+        ``data`` cast to ``floatX`` if it has no ``dtype``. Otherwise floats go to ``floatX``,
+        integers to the matching ``intX`` (``int32`` when ``floatX`` is ``float64``), and other
+        dtypes are unchanged. A masked array with nothing masked comes back filled.
+
+    Examples
+    --------
+    .. code-block:: python
+
+        import numpy as np
+        from pymc.pytensorf import convert_data
+
+        convert_data([1, 2, 3])  # floatX array
+        convert_data(np.array([1, 2, 3]))  # intX array
+        convert_data(np.array([1.0, np.nan]))  # masked array, second entry masked
+    """
     ret: np.ndarray | Variable
     if hasattr(data, "to_numpy") and hasattr(data, "isnull"):
         # typically, but not limited to pandas objects
@@ -603,7 +629,8 @@ def join_nonshared_inputs(
         last_idx += arr_len
 
     if shared_inputs is not None:
-        replace.update(shared_inputs)
+        for var, shared in shared_inputs.items():
+            replace[var] = var.type.filter_variable(shared)
 
     new_outputs = [clone_replace(output, replace, rebuild_strict=False) for output in outputs]
     return new_outputs, joined_inputs
@@ -782,7 +809,7 @@ def collect_default_updates(
             return None
 
         if len(rng_clients) > 1:
-            # Multiple clients are techincally fine if they are used in identical operations
+            # Multiple clients are technically fine if they are used in identical operations
             # We check if the default_update of each client would be the same
             all_updates = [
                 find_default_update(
@@ -1085,11 +1112,7 @@ def pregrad_inner_graphs(fgraph):
         )
 
     def rewrite(linker, op, node, inner, *, mode):
-        rewrite_graph(
-            inner,
-            include=("canonicalize", "stabilize"),
-            custom_rewrite=pregrad_inner_graphs,
-        )
+        rewrite_pregrad(inner)
 
     rewrite_inner_graph(fgraph, match, rewrite)
 
@@ -1097,7 +1120,10 @@ def pregrad_inner_graphs(fgraph):
 def rewrite_pregrad(graph):
     """Apply simplifying or stabilizing rewrites to graph that are safe to use pre-grad."""
     return rewrite_graph(
-        graph, include=("canonicalize", "stabilize"), custom_rewrite=pregrad_inner_graphs
+        graph,
+        include=("canonicalize", "stabilize"),
+        exclude=("local_view_op",),
+        custom_rewrite=pregrad_inner_graphs,
     )
 
 

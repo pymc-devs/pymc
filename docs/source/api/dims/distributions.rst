@@ -25,6 +25,7 @@ Scalar distributions
    Laplace
    Gamma
    InverseGamma
+   Wald
    Weibull
    Poisson
    NegativeBinomial
@@ -40,6 +41,8 @@ Vector distributions
    :template: distribution.rst
 
    Categorical
+   LKJCorr
+   Multinomial
    MvNormal
    ZeroSumNormal
 
