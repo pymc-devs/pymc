@@ -989,6 +989,26 @@ class HyperGeometric(Discrete):
             msg="N > 0, 0 <= good <= N, 0 <= n <= N",
         )
 
+    def icdf(value, good, bad, n):
+        lower = pt.maximum(0, n - bad)
+        upper = pt.minimum(good, n)
+        x_values = pt.arange(lower, upper + 1)
+        px_values = pt.exp(HyperGeometric.logp(x_values, good, bad, n))
+        cdf_values = pt.cumsum(px_values)
+        res = lower + pt.argmax(cdf_values >= value - 1e-12)
+        res = pt.switch(cdf_values[-1] < value, upper, res)
+        res = check_icdf_value(res, value)
+        N = good + bad
+        return check_icdf_parameters(
+            res,
+            N > 0,
+            0 <= good,
+            good <= N,
+            0 <= n,
+            n <= N,
+            msg="N > 0, 0 <= good <= N, 0 <= n <= N",
+        )
+
 
 class DiscreteUniformRV(ScipyRandomVariable):
     name = "discrete_uniform"

@@ -205,6 +205,11 @@ class TestMatchesScipy:
             Nat,
             {"N": N_domain, "k": k_domain, "n": n_domain},
         )
+        check_icdf(
+            pm.HyperGeometric,
+            {"N": N_domain, "k": k_domain, "n": n_domain},
+            lambda q, N, k, n: st.hypergeom.ppf(q, N, k, n),
+        )
 
     @pytest.mark.xfail(
         condition=(pytensor.config.floatX == "float32"),
