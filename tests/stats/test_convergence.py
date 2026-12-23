@@ -72,6 +72,34 @@ def test_warn_treedepth_multiple_samplers():
     assert "Chain 2 reached the maximum tree depth" in warns[1].message
 
 
+def test_warn_divergences_per_sampler_stats():
+    """ZarrTrace stores each step method's stats under a ``sampler_#__`` prefix."""
+    idata = arviz.from_dict(
+        {
+            "sample_stats": {
+                "sampler_0__diverging": np.array([[1, 0, 1], [0, 0, 0]]).astype(bool),
+                "sampler_2__diverging": np.array([[0, 0, 0], [0, 1, 0]]).astype(bool),
+            }
+        }
+    )
+    warns = convergence.warn_divergences(idata)
+    assert len(warns) == 1
+    assert "were 3 divergences after tuning" in warns[0].message
+
+
+def test_warn_treedepth_per_sampler_stats():
+    idata = arviz.from_dict(
+        {
+            "sample_stats": {
+                "sampler_0__reached_max_treedepth": np.array([[0, 0, 0], [0, 1, 0]]).astype(bool),
+            }
+        }
+    )
+    warns = convergence.warn_treedepth(idata)
+    assert len(warns) == 1
+    assert "Chain 1 reached the maximum tree depth" in warns[0].message
+
+
 def test_log_warning_stats(caplog):
     s1 = {"warning": "Temperature too low!"}
     s2 = {"warning": "Temperature too high!"}

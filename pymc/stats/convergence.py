@@ -14,6 +14,7 @@
 import dataclasses
 import enum
 import logging
+import re
 
 from collections.abc import Sequence
 from typing import Any
@@ -132,18 +133,32 @@ def run_convergence_checks(idata: DataTree, model) -> list[SamplerWarning]:
     return warnings
 
 
+def _get_sampler_stat(sampler_stats, stat_name: str) -> list:
+    """Get a sampler stat stored under its plain name or per sampler.
+
+    Trace backends like ``ZarrTrace`` keep each step method's stats apart, under
+    names like ``sampler_0__diverging``.
+    """
+    pattern = re.compile(rf"sampler_\d+__{re.escape(stat_name)}")
+    return [
+        sampler_stats[name]
+        for name in sampler_stats.data_vars
+        if name == stat_name or pattern.fullmatch(str(name))
+    ]
+
+
 def warn_divergences(idata: DataTree) -> list[SamplerWarning]:
     """Check sampler stats and creates a list of warnings about divergences."""
     sampler_stats = idata.get("sample_stats", None)
     if sampler_stats is None:
         return []
 
-    diverging = sampler_stats.get("diverging", None)
-    if diverging is None:
+    diverging = _get_sampler_stat(sampler_stats, "diverging")
+    if not diverging:
         return []
 
     # Warn about divergences
-    n_div = int(diverging.sum())
+    n_div = sum(int(div.sum()) for div in diverging)
     if n_div == 0:
         return []
 
@@ -166,13 +181,13 @@ def warn_treedepth(idata: DataTree) -> list[SamplerWarning]:
     if sampler_stats is None:
         return []
 
-    rmtd = sampler_stats.get("reached_max_treedepth", None)
-    if rmtd is None:
+    rmtd = _get_sampler_stat(sampler_stats, "reached_max_treedepth")
+    if not rmtd:
         return []
 
     warnings = []
-    for c in rmtd.chain:
-        if (rmtd.sel(chain=c).mean("draw") > 0.05).any():
+    for c in rmtd[0].chain:
+        if any((stat.sel(chain=c).mean("draw") > 0.05).any() for stat in rmtd):
             warnings.append(
                 SamplerWarning(
                     WarningType.TREEDEPTH,
