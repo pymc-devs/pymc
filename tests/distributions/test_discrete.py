@@ -139,6 +139,23 @@ class TestMatchesScipy:
             st.randint.logcdf(value, 1, 5),
         )
 
+    def test_discrete_logcdf_fractional_thresholds(self):
+        value = pt.dscalar("value")
+        dists = (
+            pm.BetaBinomial.dist(n=5, alpha=2, beta=3),
+            pm.DiscreteWeibull.dist(q=0.65, beta=2),
+            pm.Geometric.dist(p=0.4),
+        )
+        fn = pytensor.function([value], [pm.logcdf(dist, value) for dist in dists])
+        np.testing.assert_allclose(fn(0.5), fn(0))
+        np.testing.assert_allclose(fn(1.5), fn(1))
+
+    def test_geometric_logcdf_below_support(self):
+        value = pt.lscalar("value")
+        p = pt.dscalar("p")
+        fn = pytensor.function([value, p], pm.logcdf(pm.Geometric.dist(p), value))
+        assert fn(0, 1.0) == -np.inf
+
     def test_geometric(self):
         check_logp(
             pm.Geometric,
