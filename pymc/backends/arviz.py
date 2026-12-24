@@ -29,7 +29,7 @@ from typing import (
 import numpy as np
 import xarray
 
-from pytensor.graph import ancestors
+from pytensor.graph import Constant, ancestors
 from pytensor.tensor.sharedvar import SharedVariable
 from rich.progress import Console
 from rich.theme import Theme
@@ -39,7 +39,7 @@ import pymc
 
 from pymc.model import BaseModel, modelcontext
 from pymc.progress_bar import CustomProgress, default_progress_theme
-from pymc.pytensorf import PointFunc, extract_obs_data
+from pymc.pytensorf import PointFunc, _cheap_eval_mode, extract_obs_data, rvs_in_graph
 from pymc.util import get_default_varnames
 
 if TYPE_CHECKING:
@@ -164,8 +164,15 @@ def find_constants(model: BaseModel) -> dict[str, Var]:
 
         if isinstance(var, SharedVariable):
             var_value = var.get_value()
-        else:
+        elif isinstance(var, Constant):
             var_value = var.data
+        elif rvs_in_graph(var):
+            # Possible when a later `pm.do` makes an input of the expression random
+            warnings.warn(f"Could not extract data from {var}, it depends on random variables")
+            continue
+        else:
+            # Not `extract_obs_data`, which reads `x[array].set(y)` as imputed data and masks it
+            var_value = var.eval(mode=_cheap_eval_mode)
         constant_data[var.name] = var_value
 
     return constant_data

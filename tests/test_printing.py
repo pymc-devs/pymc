@@ -15,6 +15,7 @@
 import re
 
 import numpy as np
+import pytensor.tensor as pt
 
 from pytensor.tensor.random import normal
 from rich.console import Console
@@ -423,6 +424,27 @@ def test_data_var_repr_no_params():
     text_no_params = model.str_repr(include_params=False)
     assert "x = Data" in text_no_params
     assert "y ~ Normal" in text_no_params
+
+
+def test_expression_data_var_in_repr():
+    """Data variables can be expressions, e.g. from `pm.do` (issue #8754)."""
+    with Model() as model:
+        d = Data("d", 0.0)
+        x = Normal("x")
+        z = Normal("z")
+        w = Normal("w")
+        Normal("y", x + z + w)
+
+    model = pm.do(model, {x: pt.exp(d), z: pt.exp(pt.zeros(())), w: pt.scalar()})
+
+    text = model.str_repr()
+    assert "x = Data(f(d))" in text
+    assert "z = Data(<constant>)" in text
+    assert "w = Data\n" in text
+
+    latex = model.str_repr(formatting="latex")
+    assert r"\operatorname{Data}(f(\text{d}))" in latex
+    assert r"\operatorname{Data}(\text{<constant>})" in latex
 
 
 def test_data_var_latex_underscore_escaping():
