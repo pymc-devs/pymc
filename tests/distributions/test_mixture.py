@@ -1772,32 +1772,20 @@ class TestZeroOneInflatedBeta(BaseTestDistributionRandom):
 
 
 class TestZeroOneInflatedBetaLogp:
-    def test_logp_at_zero(self):
-        zoi, coi, mu, kappa = 0.3, 0.4, 0.4, 10.0
-        expected = np.log(zoi) + np.log1p(-coi)
-        with pm.Model():
-            dist = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, mu=mu, kappa=kappa)
-            got = pm.logp(dist, 0.0).eval()
-        np.testing.assert_allclose(got, expected, rtol=1e-6)
-
-    def test_logp_at_one(self):
-        zoi, coi, mu, kappa = 0.3, 0.4, 0.4, 10.0
-        expected = np.log(zoi) + np.log(coi)
-        with pm.Model():
-            dist = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, mu=mu, kappa=kappa)
-            got = pm.logp(dist, 1.0).eval()
-        np.testing.assert_allclose(got, expected, rtol=1e-6)
-
-    def test_logp_interior(self):
+    def test_logp(self):
         zoi, coi, mu, kappa = 0.3, 0.4, 0.4, 10.0
         alpha = mu * kappa
         beta = (1 - mu) * kappa
-        for v in [0.1, 0.3, 0.5, 0.7, 0.9]:
-            expected = np.log1p(-zoi) + st.beta.logpdf(v, alpha, beta)
-            with pm.Model():
-                dist = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, mu=mu, kappa=kappa)
-                got = pm.logp(dist, v).eval()
-            np.testing.assert_allclose(got, expected, rtol=1e-6, err_msg=f"Mismatch at value={v}")
+        cases = [
+            (0.0, np.log(zoi) + np.log1p(-coi)),
+            (1.0, np.log(zoi) + np.log(coi)),
+        ] + [
+            (v, np.log1p(-zoi) + st.beta.logpdf(v, alpha, beta)) for v in (0.1, 0.3, 0.5, 0.7, 0.9)
+        ]
+        values = np.array([c[0] for c in cases])
+        expected = np.array([c[1] for c in cases])
+        dist = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, mu=mu, kappa=kappa)
+        np.testing.assert_allclose(pm.logp(dist, values).eval(), expected, rtol=1e-6)
 
     def test_support_point(self):
         zoi, coi, mu, kappa = 0.2, 0.3, 0.4, 10.0
@@ -1810,51 +1798,52 @@ class TestZeroOneInflatedBetaLogp:
         np.testing.assert_allclose(float(sp), expected, rtol=1e-6)
 
     def test_parameter_constraints(self):
-        with pytest.raises(ParameterValueError):
-            with pm.Model():
-                dist = pm.ZeroOneInflatedBeta.dist(zoi=1.5, coi=0.4, mu=0.5, kappa=10)
-                pm.logp(dist, 0.5).eval()
-        with pytest.raises(ParameterValueError):
-            with pm.Model():
-                dist = pm.ZeroOneInflatedBeta.dist(zoi=0.3, coi=1.5, mu=0.5, kappa=10)
-                pm.logp(dist, 0.5).eval()
+        invalid_params = [
+            {"zoi": -0.5, "coi": 0.4, "mu": 0.5, "kappa": 10},
+            {"zoi": 1.5, "coi": 0.4, "mu": 0.5, "kappa": 10},
+            {"zoi": 0.3, "coi": -0.5, "mu": 0.5, "kappa": 10},
+            {"zoi": 0.3, "coi": 1.5, "mu": 0.5, "kappa": 10},
+            {"zoi": 0.3, "coi": 0.4, "alpha": -1.0, "beta": 5.0},
+            {"zoi": 0.3, "coi": 0.4, "alpha": 5.0, "beta": -1.0},
+            {"zoi": 0.3, "coi": 0.4, "mu": 0.5, "kappa": -10},
+        ]
+        for params in invalid_params:
+            logp_term = pm.logp(pm.ZeroOneInflatedBeta.dist(**params), 0.5)
+            with pytest.raises(ParameterValueError):
+                logp_term.eval()
 
-        with pytest.raises(ParameterValueError):
-            with pm.Model():
-                dist = pm.ZeroOneInflatedBeta.dist(zoi=0.3, coi=0.4, alpha=-1.0, beta=5.0)
-                pm.logp(dist, 0.5).eval()
+        valid_params = [
+            {"zoi": 0.0, "coi": 0.4, "mu": 0.5, "kappa": 10},
+            {"zoi": 1.0, "coi": 0.4, "mu": 0.5, "kappa": 10},
+            {"zoi": 0.3, "coi": 0.0, "mu": 0.5, "kappa": 10},
+            {"zoi": 0.3, "coi": 1.0, "mu": 0.5, "kappa": 10},
+        ]
+        for params in valid_params:
+            pm.logp(pm.ZeroOneInflatedBeta.dist(**params), 0.5).eval()
 
     def test_incompatible_parametrization_raises(self):
         with pytest.raises(ValueError, match="Incompatible parametrization"):
             pm.ZeroOneInflatedBeta.dist(zoi=0.8, coi=0.25, mu=0.5, kappa=10, alpha=5, beta=5)
 
     def test_zib_special_case(self):
-        with pm.Model():
-            y = pm.ZeroOneInflatedBeta("y", zoi=0.5, coi=0.0, mu=0.5, kappa=10, size=1000)
-            prior = pm.sample_prior_predictive(draws=1, random_seed=42)
-        samples = prior.prior["y"].values.flatten()
+        dist = pm.ZeroOneInflatedBeta.dist(zoi=0.5, coi=0.0, mu=0.5, kappa=10)
+        samples = pm.draw(dist, draws=1000, random_seed=42)
         assert np.sum(samples == 1.0) == 0
 
     def test_oib_special_case(self):
-        with pm.Model():
-            y = pm.ZeroOneInflatedBeta("y", zoi=0.5, coi=1.0, mu=0.5, kappa=10, size=1000)
-            prior = pm.sample_prior_predictive(draws=1, random_seed=42)
-        samples = prior.prior["y"].values.flatten()
+        dist = pm.ZeroOneInflatedBeta.dist(zoi=0.5, coi=1.0, mu=0.5, kappa=10)
+        samples = pm.draw(dist, draws=1000, random_seed=42)
         assert np.sum(samples == 0.0) == 0
 
     def test_high_zoi_produces_many_boundaries(self):
-        with pm.Model():
-            y = pm.ZeroOneInflatedBeta("y", zoi=0.9, coi=0.5, mu=0.5, kappa=10, size=2000)
-            prior = pm.sample_prior_predictive(draws=1, random_seed=42)
-        samples = prior.prior["y"].values.flatten()
+        dist = pm.ZeroOneInflatedBeta.dist(zoi=0.9, coi=0.5, mu=0.5, kappa=10)
+        samples = pm.draw(dist, draws=2000, random_seed=42)
         prop_boundary = np.mean((samples == 0.0) | (samples == 1.0))
         assert 0.83 < prop_boundary < 0.95
 
     def test_zoib_both_boundaries(self):
-        with pm.Model():
-            y = pm.ZeroOneInflatedBeta("y", zoi=0.5, coi=0.5, mu=0.5, kappa=10, size=5000)
-            prior = pm.sample_prior_predictive(draws=1, random_seed=42)
-        samples = prior.prior["y"].values.flatten()
+        dist = pm.ZeroOneInflatedBeta.dist(zoi=0.5, coi=0.5, mu=0.5, kappa=10)
+        samples = pm.draw(dist, draws=5000, random_seed=42)
         prop_zeros = np.mean(samples == 0.0)
         prop_ones = np.mean(samples == 1.0)
         prop_interior = np.mean((samples > 0.0) & (samples < 1.0))
