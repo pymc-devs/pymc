@@ -39,7 +39,7 @@ import pymc
 
 from pymc.model import BaseModel, modelcontext
 from pymc.progress_bar import CustomProgress, default_progress_theme
-from pymc.pytensorf import PointFunc, _cheap_eval_mode, extract_obs_data
+from pymc.pytensorf import PointFunc, _cheap_eval_mode, extract_obs_data, rvs_in_graph
 from pymc.util import get_default_varnames
 
 if TYPE_CHECKING:
@@ -166,6 +166,10 @@ def find_constants(model: BaseModel) -> dict[str, Var]:
             var_value = var.get_value()
         elif isinstance(var, Constant):
             var_value = var.data
+        elif rvs_in_graph(var):
+            # Possible when a later `pm.do` makes an input of the expression random
+            warnings.warn(f"Could not extract data from {var}, it depends on random variables")
+            continue
         else:
             # Not `extract_obs_data`, which reads `x[array].set(y)` as imputed data and masks it
             var_value = var.eval(mode=_cheap_eval_mode)

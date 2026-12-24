@@ -21,6 +21,7 @@ import xarray
 
 from arviz_base.testing import check_multiple_attrs
 from numpy import ma
+from pytensor.graph.utils import MissingInputError
 from pytensor.tensor.subtensor import AdvancedIncSubtensor
 from xarray.testing import assert_equal
 
@@ -503,6 +504,27 @@ class TestDataPyMC:
         x_data = idata["constant_data"]["x"]
         assert x_data.dims == ("trial",)
         np.testing.assert_allclose(x_data.values, expected)
+
+    def test_constant_data_random_expression(self):
+        """Test that data variables that became random are not evaluated."""
+        with pm.Model() as model:
+            d = pm.Data("d", 0.0)
+            x = pm.Normal("x")
+            pm.Normal("z")
+
+        model = pm.do(model, {x: pt.exp(d)})
+        model = pm.do(model, {"d": model["z"] * 2})
+        assert model.data_vars == [model["x"]]
+
+        with pytest.warns(UserWarning, match="x, it depends on random variables"):
+            assert find_constants(model) == {}
+
+    def test_constant_data_explicit_input_raises(self):
+        with pm.Model() as model:
+            x = pm.Normal("x")
+
+        with pytest.raises(MissingInputError):
+            find_constants(pm.do(model, {x: pt.exp(pt.scalar("free"))}))
 
     @pytest.mark.parametrize("constant_in_generative_graph", [True, False])
     def test_observed_data_not_constant(self, constant_in_generative_graph):
