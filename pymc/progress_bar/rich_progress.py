@@ -19,7 +19,6 @@ from sys import stderr
 from typing import Any, Self
 
 from rich.box import SIMPLE_HEAD
-from rich.color import Color
 from rich.console import Console, ConsoleOptions, RenderResult
 from rich.progress import (
     BarColumn,
@@ -151,21 +150,24 @@ class CustomBarColumn(BarColumn):
     """Bar column that recolors on divergences and renders a separator marker."""
 
     def __init__(self, *args, failing_color: str = "red", **kwargs):
-        # Resolve the failure color with Rich, which is already a dependency.
-        # matplotlib is not a PyMC dependency, so it must not be imported here.
         self.failing_color = failing_color
-        self.failing_rgb = list(Color.parse(failing_color).get_truecolor())
+        self.failing_style = Style.parse(failing_color)
 
         super().__init__(*args, **kwargs)
 
         self.default_complete_style = self.complete_style
         self.default_finished_style = self.finished_style
 
+    def _failing(self, style: Style | str | None) -> Style:
+        if isinstance(style, Style):
+            return style + self.failing_style
+        return self.failing_style
+
     def callbacks(self, task: Task):
         """Update bar color based on failure state."""
         if task.fields["failing"]:
-            self.complete_style = Style.parse("rgb({},{},{})".format(*self.failing_rgb))
-            self.finished_style = Style.parse("rgb({},{},{})".format(*self.failing_rgb))
+            self.complete_style = self._failing(self.default_complete_style)
+            self.finished_style = self._failing(self.default_finished_style)
         else:
             self.complete_style = self.default_complete_style
             self.finished_style = self.default_finished_style
@@ -266,8 +268,8 @@ class RichProgressBackend:
                 bar_width=None,
                 table_column=Column("Progress", ratio=2),
                 failing_color="#d62728",
-                complete_style=Style.parse("rgb(31,119,180)"),
-                finished_style=Style.parse("rgb(31,119,180)"),
+                complete_style=Style.parse("#1f77b4"),
+                finished_style=Style.parse("#1f77b4"),
             ),
             *columns,
             console=Console(theme=theme),
@@ -295,7 +297,7 @@ class RichProgressBackend:
                 total=self.initial_total,
                 task_idx=task_idx,
                 sampling_speed=0,
-                speed_unit="draws/s",
+                speed_unit=f"{self.step_name.lower()}s/s",
                 failing=False,
                 **{stat: value[task_idx] for stat, value in self.progress_stats.items()},
             )
