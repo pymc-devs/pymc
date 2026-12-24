@@ -15,6 +15,7 @@ import re
 import warnings
 
 import numpy as np
+import pytensor.tensor as pt
 import pytest
 import xarray
 
@@ -481,6 +482,27 @@ class TestDataPyMC:
         assert inference_data.log_likelihood["obs"].shape == (2, 100, 3)
         # test that scalars are dimensionless in constant_data (issue #6755)
         assert inference_data.constant_data["beta_sigma"].ndim == 0
+
+    @pytest.mark.parametrize(
+        "intervention, expected",
+        [
+            (pt.exp, np.exp([0.0, 1.0, 2.0])),
+            (lambda d: d[[0, 2]].set(9.0), [9.0, 1.0, 9.0]),
+        ],
+        ids=["exp", "set_subtensor"],
+    )
+    def test_constant_data_expression(self, intervention, expected):
+        """Test that data variables can be expressions, e.g. from `pm.do` (issue #8754)."""
+        with pm.Model(coords={"trial": [0, 1, 2]}) as model:
+            d = pm.Data("d", [0.0, 1.0, 2.0], dims=["trial"])
+            x = pm.Normal("x", dims=["trial"])
+            pm.Normal("y", x, dims=["trial"])
+
+        idata = pm.sample_prior_predictive(5, model=pm.do(model, {x: intervention(d)}))
+
+        x_data = idata["constant_data"]["x"]
+        assert x_data.dims == ("trial",)
+        np.testing.assert_allclose(x_data.values, expected)
 
     @pytest.mark.parametrize("constant_in_generative_graph", [True, False])
     def test_observed_data_not_constant(self, constant_in_generative_graph):
