@@ -1931,4 +1931,8 @@ class TestZeroOneInflatedBetaLogp:
             Unit,
             {"zoi": Unit, "coi": Unit, "alpha": Rplus, "beta": Rplus},
             zoib_logcdf,
+            # ZOIB assigns point masses at 0 and 1
+            # Thus survival at the lower edge is 1 - P(y=0), not 1.
+            # The check assumes continuous tails.
+            check_support_endpoints=False,
         )
