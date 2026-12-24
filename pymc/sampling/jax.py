@@ -114,6 +114,12 @@ def get_jaxified_graph(
 
 
 def get_jaxified_logp(model: Model, negative_logp: bool = True) -> Callable[[ArrayLike], jax.Array]:
+    """Compile the model log probability into a JAX callable.
+
+    The callable takes a sequence of values in ``model.value_vars`` order.
+    It returns the log probability by default, or its negation when
+    ``negative_logp=False``.
+    """
     model_logp = model.logp()
     if not negative_logp:
         model_logp = -model_logp

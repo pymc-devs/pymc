@@ -55,7 +55,7 @@ jobs:
     strategy:
       matrix:
         linker: [cvm, numba]
-        python-version: ["3.14"]
+        python-version: ["3.15"]
         test-subset:
           - |
             tests/test_util.py
@@ -92,6 +92,7 @@ jobs:
           - |
             tests/tuning/test_scaling.py
             tests/tuning/test_starting.py
+            tests/tuning/test_scipy_interface.py
             tests/distributions/test_dist_math.py
             tests/distributions/test_transform.py
             tests/sampling/test_mcmc.py
@@ -144,6 +145,7 @@ jobs:
           - |
             tests/dims/distributions/test_core.py
             tests/dims/distributions/test_censored.py
+            tests/dims/distributions/test_custom.py
             tests/dims/distributions/test_scalar.py
             tests/dims/distributions/test_vector.py
             tests/dims/test_model.py
@@ -248,7 +250,7 @@ jobs:
     strategy:
       matrix:
         linker: [cvm, numba]
-        python-version: ["3.14"]
+        python-version: ["3.15"]
         test-subset:
           - |
             tests/sampling/test_parallel.py
@@ -363,14 +365,14 @@ jobs:
       matrix:
         linker: [cvm, numba]
         os: [windows-2022]
-        python-version: ["3.14"]
+        python-version: ["3.15"]
         test-subset:
-          - tests/sampling/test_mcmc.py tests/ode/test_ode.py tests/ode/test_utils.py tests/distributions/test_transform.py
+          - tests/sampling/test_mcmc.py tests/ode/test_ode.py tests/ode/test_utils.py tests/distributions/test_transform.py tests/variational/test_inference.py
       fail-fast: false
     runs-on: ${{ matrix.os }}
     env:
       TEST_SUBSET: ${{ matrix.test-subset }}
-      PYTENSOR_FLAGS: floatX=float32
+      PYTENSOR_FLAGS: floatX=float32,linker=${{ matrix.linker }}
       # See the ubuntu job for why the numba codegen target is pinned.
       NUMBA_CPU_NAME: generic
       NUMBA_CPU_FEATURES: ""

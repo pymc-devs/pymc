@@ -233,8 +233,8 @@ def get_lkj_cases():
     """
     tri = np.array([0.7, 0.0, -0.7])
     return [
-        (tri, 1, 3, 1.5963125911388549),
-        (tri, 3, 3, -7.7963493376312742),
+        (tri, 1, 3, -1.9329848677707377),
+        (tri, 3, 3, -8.188414960713178),
         (tri, 0, 3, -np.inf),
         (np.array([1.1, 0.0, -0.7]), 1, 3, -np.inf),
         (np.array([0.7, 0.0, -1.1]), 1, 3, -np.inf),
@@ -367,6 +367,21 @@ class TestMatchesScipy:
         np.testing.assert_allclose(
             pm.logp(dist, value).eval(),
             ref_logp(value, mu, cov),
+        )
+
+    def test_matrixnormal_batched_value(self):
+        rng = np.random.default_rng(1983)
+        mu = floatX(rng.normal(size=(2, 3)))
+        rowcov = floatX(np.eye(2) + 0.2)
+        colcov = floatX(np.eye(3) + 0.3)
+        value = floatX(rng.normal(size=(2, 4, 2, 3)))
+        dist = pm.MatrixNormal.dist(mu=mu, rowcov=rowcov, colcov=colcov, size=(2, 4))
+
+        ref_logp = np.vectorize(matrix_normal_logpdf_cov, signature="(m,n),(m,n),(m,m),(n,n)->()")
+        np.testing.assert_allclose(
+            pm.logp(dist, value).eval(),
+            ref_logp(value, mu, rowcov, colcov),
+            rtol=select_by_precision(float64=1e-10, float32=1e-5),
         )
 
     @pytest.mark.parametrize("n", [1, 2, 3])
@@ -575,6 +590,43 @@ class TestMatchesScipy:
         npt.assert_almost_equal(
             model.compile_logp()(point), lp, decimal=decimals, err_msg=str(point)
         )
+
+    @pytest.mark.parametrize(
+        "n,eta,normalizer",
+        [(2, 1, 0.5), (3, 2, 16 / (3 * np.pi**2)), (4, 1, 27 / (32 * np.pi**2))],
+        ids=["uniform_2d", "nonunit_eta", "uniform_4d"],
+    )
+    def test_lkjcorr_normalization(self, n, eta, normalizer):
+        # Integrating the Cholesky density over each row's unit ball gives these constants.
+        # At the identity, the logp is just the log normalizing constant.
+        actual = pm.logp(pm.LKJCorr.dist(n=n, eta=eta), np.eye(n)).eval()
+        tolerance = select_by_precision(float64=1e-7, float32=1e-4)
+        npt.assert_allclose(actual, np.log(normalizer), atol=tolerance)
+
+    def test_lkjcorr_factor_density_ratio(self):
+        n = 4
+        factor = np.eye(n)
+        factor[1, :2] = [0.6, 0.8]
+        factor[2, :3] = [0.2, -0.3, np.sqrt(0.87)]
+        factor[3, :] = [0.1, 0.2, -0.3, np.sqrt(0.86)]
+        log_jacobian = 2 * np.log(0.8) + 0.5 * np.log(0.87)
+
+        # Ratios to the identity cancel the normalizer and check determinant and Jacobian terms.
+        expected = np.linalg.slogdet(factor @ factor.T)[1] + log_jacobian
+        values = np.stack([np.eye(n), factor])
+        actual = pm.logp(pm.LKJCorr.dist(n=n, eta=2, size=2), values).eval()
+        assert actual.shape == (2,)
+        tolerance = select_by_precision(float64=1e-7, float32=1e-4)
+        npt.assert_allclose(actual[1] - actual[0], expected, atol=tolerance)
+
+    def test_lkjcorr_symbolic_eta_gradient(self):
+        # For n=2 at identity, logp = -betaln(1/2, eta).
+        # Its derivative at eta=1 is 2 - 2*log(2); the eta=1 special case gave zero.
+        eta = pt.scalar("eta")
+        logp = pm.logp(pm.LKJCorr.dist(n=2, eta=eta), np.eye(2))
+        fn = pytensor.function([eta], pt.grad(logp, eta))
+        tolerance = select_by_precision(float64=1e-7, float32=1e-4)
+        npt.assert_allclose(fn(1.0), 2 - 2 * np.log(2), atol=tolerance)
 
     @pytest.mark.parametrize("n", [1, 2, 3])
     def test_dirichlet(self, n):
@@ -939,7 +991,26 @@ def test_car_alpha_bounds(alpha):
         pm.logp(car_dist, values).eval()
 
 
-class TestLKJCholeskCov:
+class TestLKJCholeskyCov:
+    def test_covariance_density(self):
+        sds = np.array([0.7, 1.8])
+        factor = sds[:, None] * np.array([[1.0, 0.0], [0.6, 0.8]])
+        n = pt.lscalar("n")
+        eta = pt.scalar("eta")
+        rv = pm.LKJCholeskyCov.dist(
+            n=n, eta=eta, sd_dist=pm.Exponential.dist(1), compute_corr=False
+        )
+        logp = pm.logp(rv, factor[np.tril_indices(2)])
+        fn = pytensor.function([n, eta], [logp, pt.grad(logp, eta)])
+        # Uniform correlation, independent Exponential scales, and the scale-map Jacobian.
+        expected = -np.log(2) - sds.sum() + np.log(0.8) - np.log(sds[1])
+        actual, eta_gradient = fn(2, 1.0)
+        tolerance = select_by_precision(float64=1e-7, float32=1e-4)
+        npt.assert_allclose(actual, expected, atol=tolerance)
+        # d(logp)/d(eta) adds the log determinant to the normalizer derivative.
+        expected_gradient = 2 - 2 * np.log(2) + 2 * np.log(0.8)
+        npt.assert_allclose(eta_gradient, expected_gradient, atol=tolerance)
+
     def test_dist(self):
         sd_dist = pm.Exponential.dist(1, size=(10, 3))
         x = pm.LKJCholeskyCov.dist(n=3, eta=1, sd_dist=sd_dist, size=10, compute_corr=False)
@@ -1604,6 +1675,15 @@ class TestZeroSumNormal:
             self.assert_zerosum_axes(samples, n_zerosum_axes)
             self.assert_zerosum_axes(samples, nonzero_axes, check_zerosum_axes=False)
 
+    def test_logp_float32(self):
+        with pytensor.config.change_flags(floatX="float32"):
+            dist = pm.ZeroSumNormal.dist(sigma=10, shape=(1000, 5))
+            draws = pm.draw(dist, random_seed=1)
+            assert draws.dtype == "float32"
+            assert np.isfinite(pm.logp(dist, draws).eval()).all()
+            with pytest.raises(ParameterValueError):
+                pm.logp(dist, draws + np.float32(1e-2)).eval()
+
     @pytest.mark.parametrize(
         "error, match, shape, support_shape, n_zerosum_axes",
         [
@@ -1735,7 +1815,7 @@ class TestZeroSumNormal:
     def test_does_not_upcast_to_float64(self):
         with pytensor.config.change_flags(floatX="float32", warn_float64="raise"):
             with pm.Model() as m:
-                pm.ZeroSumNormal("b", sigma=1, shape=(2,))
+                pm.ZeroSumNormal("b", sigma=1.0, shape=(2,))
             m.logp()
 
     def test_batched_sigma(self):
@@ -2168,7 +2248,7 @@ class TestMatrixNormal(BaseTestDistributionRandom):
                 colcov=np.eye(3),
             )
             with pytest.raises(ValueError):
-                logp(matrixnormal, pytensor.tensor.ones((3, 3, 3)))
+                logp(matrixnormal, pytensor.tensor.ones(3))
 
     def check_random_variable_prior(self):
         """
@@ -2287,6 +2367,22 @@ class TestLKJCorr(BaseTestDistributionRandom):
             size=1000,
         )
 
+    def test_every_pair_prior_moments(self):
+        n, eta = 3, 2
+        seed = sum(map(ord, "lkj-regression"))
+        count = 20_000
+        factor = pm.draw(pm.LKJCorr.dist(n=n, eta=eta, size=count), random_seed=seed)
+        corr = factor @ factor.swapaxes(-1, -2)
+        pairs = corr[:, *np.tril_indices(n, -1)]
+        # Lewandowski et al. (2009), doi:10.1016/j.jmva.2009.04.008:
+        # (rho + 1) / 2 ~ Beta(a, a), where a = eta - 1 + n / 2.
+        denominator = 2 * eta + n - 1
+        second = 1 / denominator
+        fourth = 3 / (denominator * (denominator + 2))
+        # Use six Monte Carlo standard errors, with Var(rho**2) = fourth - second**2.
+        second_tolerance = 6 * np.sqrt((fourth - second**2) / count)
+        npt.assert_allclose((pairs**2).mean(axis=0), second, atol=second_tolerance)
+
 
 def test_LKJCorr_default_transform():
     # Make n large -- regression test for https://github.com/pymc-devs/pymc/issues/7101
@@ -2306,7 +2402,21 @@ def test_LKJCorr_default_transform():
     assert np.isfinite(fn(x_val)).all()
 
 
-class TestLKJCholeskyCov(BaseTestDistributionRandom):
+def test_LKJCorr_coord_dims():
+    # Coord lengths are shared variables: the random scan must take them as explicit inputs,
+    # and logp must accept a non-constant n
+    coords = {"batch": range(2), "a": range(3), "b": range(3)}
+    with pm.Model(coords=coords) as m:
+        x = pm.LKJCorr("x", n=m.dim_lengths["a"], eta=2.0, dims=("batch", "a", "b"))
+    with pm.Model() as ref:
+        pm.LKJCorr("x", n=3, eta=2.0, shape=(2, 3, 3))
+
+    assert pm.draw(x).shape == (2, 3, 3)
+    point = {"x_cholesky_corr__": np.random.default_rng(0).normal(size=(2, 3))}
+    np.testing.assert_allclose(m.compile_logp()(point), ref.compile_logp()(point))
+
+
+class TestLKJCholeskyCovRandom(BaseTestDistributionRandom):
     pymc_dist = _LKJCholeskyCov
     pymc_dist_params = {"n": 3, "eta": 1.0, "sd_dist": pm.DiracDelta.dist([0.5, 1.0, 2.0])}
     expected_rv_op_params = {"n": 3, "eta": 1.0, "sd_dist": pm.DiracDelta.dist([0.5, 1.0, 2.0])}
@@ -2341,6 +2451,28 @@ class TestLKJCholeskyCov(BaseTestDistributionRandom):
         rng = np.random.default_rng(2248)
         x = _LKJCholeskyCov.dist(n=2, eta=100_000, sd_dist=pm.DiracDelta.dist([0.5, 2.0]))
         assert np.all(np.abs(draw(x, random_seed=rng) - np.array([0.5, 0, 2.0])) < 0.01)
+
+    def test_every_pair_prior_moments(self):
+        n, eta = 4, 0.5
+        seed = sum(map(ord, "lkj-regression"))
+        count = 20_000
+        rv = pm.LKJCholeskyCov.dist(
+            n=n, eta=eta, sd_dist=pm.Exponential.dist(1), size=count, compute_corr=False
+        )
+        packed = pm.draw(rv, random_seed=seed)
+        factor = np.zeros((count, n, n))
+        factor[:, *np.tril_indices(n)] = packed
+        factor /= np.linalg.norm(factor, axis=-1, keepdims=True)
+        corr = factor @ factor.swapaxes(-1, -2)
+        pairs = corr[:, *np.tril_indices(n, -1)]
+        # Lewandowski et al. (2009), doi:10.1016/j.jmva.2009.04.008:
+        # (rho + 1) / 2 ~ Beta(a, a), where a = eta - 1 + n / 2.
+        denominator = 2 * eta + n - 1
+        second = 1 / denominator
+        fourth = 3 / (denominator * (denominator + 2))
+        # Use six Monte Carlo standard errors, with Var(rho**2) = fourth - second**2.
+        second_tolerance = 6 * np.sqrt((fourth - second**2) / count)
+        npt.assert_allclose((pairs**2).mean(axis=0), second, atol=second_tolerance)
 
 
 class TestICAR(BaseTestDistributionRandom):
@@ -2440,23 +2572,33 @@ def test_car_rng_fn(sparse):
     assert p > delta
 
 
-def test_mvnormal_no_cholesky_in_model_logp():
-    """
-    Test MvNormal likelihood when using Cholesky factor parameterization does not unnecessarily
-    recompute the cholesky factorization
-    Reversion test of #6717
-    """
+@pytest.mark.parametrize("weighted", [False, True], ids=["direct", "weighted"])
+@pytest.mark.parametrize("freeze", [False, True])
+def test_mvnormal_no_cholesky_in_model_logp(weighted, freeze):
+    """Reuse the supplied Cholesky factor in the logp and its derivatives (#6717)."""
     with pm.Model() as m:
         batch_size = 10
         n = 3
-        sd_dist = pm.HalfNormal.dist(shape=n)
-        chol, corr, sigmas = pm.LKJCholeskyCov("cov", n=n, eta=1, sd_dist=sd_dist)
+        chol, _, _ = pm.LKJCholeskyCov("cov", n=n, eta=1, sd_dist=pm.HalfNormal.dist(shape=n))
+        if weighted:
+            # Wrap a weighted sum of two LKJ Cholesky factors in a Deterministic.
+            # Check that MvNormal can reuse the factor after the view is removed.
+            right, _, _ = pm.LKJCholeskyCov(
+                "right", n=n, eta=1, sd_dist=pm.HalfNormal.dist(shape=n)
+            )
+            weight = pm.Beta("weight", 2, 2)
+            chol = pm.Deterministic("chol", weight * chol + (1 - weight) * right)
+        else:
+            chol = pt.broadcast_to(chol, (batch_size, n, n))
         mu = np.zeros(n)
         data = np.ones((batch_size, n))
-        pm.MvNormal("y", mu=mu, chol=pt.broadcast_to(chol, (batch_size, n, n)), observed=data)
+        pm.MvNormal("y", mu=mu, chol=chol, observed=data)
+
+    if freeze:
+        m = pm.model.transform.freeze_dims_and_data(m)
 
     contains_cholesky_op = lambda fgraph: any(  # noqa: E731
-        isinstance(node.op, Cholesky) for node in fgraph.apply_nodes
+        isinstance(getattr(node.op, "core_op", node.op), Cholesky) for node in fgraph.apply_nodes
     )
 
     logp = m.compile_logp()
@@ -2475,7 +2617,7 @@ def test_mvnormal_no_cholesky_in_model_logp():
 def test_wishart_no_cholesky_in_model_logp():
     """The Cholesky-based Wishart logp must not retain a Cholesky op for free RVs.
 
-    The default ``CholeskyCovTransform`` produces ``L @ L.T`` with ``L`` tagged as
+    The default ``CholeskyCovTransform`` produces ``L @ L.T`` and declares ``L``
     lower-triangular, so PyTensor's ``cholesky_ldotlt`` rewrite folds the apparent
     ``cholesky(L @ L.T)`` round trip in ``Wishart.logp`` back to ``L``. This test
     locks in that property; if it fails the architecture has degraded and a custom
@@ -2637,3 +2779,24 @@ def test_precision_mv_normal_optimization():
         y_logp_fn(y=y_test, Q=Q_test),
         st.multivariate_normal.logpdf(y_test, mu_test, cov=Sigma_test),
     )
+
+
+@pytest.mark.parametrize(
+    "build_output",
+    [
+        lambda: logp(pm.MvNormal.dist(mu=pt.vector("mu"), chol=pt.matrix("chol")), pt.vector()),
+        lambda: logp(
+            pm.MatrixNormal.dist(
+                mu=pt.matrix("mu"), rowchol=pt.matrix("rowchol"), colchol=pt.matrix("colchol")
+            ),
+            pt.matrix(),
+        ),
+        lambda: logp(pm.Wishart.dist(nu=4.0, V=pt.matrix("V")), pt.matrix()),
+        lambda: logp(pm.LKJCorr.dist(n=3, eta=2.0), pt.matrix(shape=(3, 3))),
+        lambda: logp(pm.StickBreakingWeights.dist(alpha=2.0, K=4), pt.vector(shape=(5,))),
+    ],
+    ids=["MvNormal", "MatrixNormal", "Wishart", "LKJCorr", "StickBreakingWeights"],
+)
+def test_logp_does_not_upcast_to_float64(build_output):
+    with pytensor.config.change_flags(floatX="float32", warn_float64="raise"):
+        assert build_output().dtype == "float32"

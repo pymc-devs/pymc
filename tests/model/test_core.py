@@ -1821,7 +1821,7 @@ class TestImputationMissingData:
             {"theta1_unobserved": [2, 4], "theta2_unobserved": [0, 1, 3]}
         )
 
-        assert m_logp == m_missing_logp
+        npt.assert_allclose(m_logp, m_missing_logp)
 
     def test_missing_multivariate_separable(self):
         with pm.Model() as m_miss:
@@ -2005,8 +2005,7 @@ class TestModelDebug:
 
         out, _ = capfd.readouterr()
         if fn == "dlogp":
-            # var dlogp is 0 or 1 without a likelihood
-            assert "No problems found" in out
+            assert "Some of the values of variable y are associated with a non-finite dlogp" in out
         elif fn == "logp":
             assert "The parameters evaluate to:\n0: [0.]\n1: [ 1. -1.  1.]" in out
             assert "This does not respect one of the following constraints: sigma > 0" in out
@@ -2059,6 +2058,24 @@ class TestModelDebug:
             "Some of the observed values of variable y are associated with a non-finite logp" in out
         )
         assert "value = 0.53 -> logp = -inf" in out
+
+    def test_invalid_scalar_dlogp(self, capfd):
+        with pm.Model() as m:
+            pm.Normal("x", mu=0, sigma=0)
+        m.debug(fn="dlogp")
+
+        out, _ = capfd.readouterr()
+        assert "value = 0.0 -> dlogp = nan" in out
+
+    def test_invalid_potential(self, capfd):
+        with pm.Model() as m:
+            a = pm.Normal("a")
+            pm.Potential("p", pt.log(a))
+        m.debug(point={"a": -1.0})
+
+        out, _ = capfd.readouterr()
+        assert "The variable p has the following parameters" in out
+        assert "This combination seems able to generate non-finite values" in out
 
 
 def test_model_logp_fast_compile():

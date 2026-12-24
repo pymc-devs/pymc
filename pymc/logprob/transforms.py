@@ -247,24 +247,6 @@ def measurable_transform_logprob(op: MeasurableTransform, values, *inputs, **kwa
     return pt.switch(pt.isnan(jacobian), -np.inf, input_logprob + jacobian)
 
 
-MONOTONICALLY_INCREASING_OPS = (
-    Exp,
-    Log,
-    Add,
-    Sinh,
-    Tanh,
-    ArcSin,
-    ArcTan,
-    ArcSinh,
-    ArcCosh,
-    ArcTanh,
-    Erf,
-    Erfinv,
-    Sigmoid,
-)
-MONOTONICALLY_DECREASING_OPS = (ArcCos, Erfc, Erfcx, Erfcinv)
-
-
 @_logcdf.register(MeasurableTransform)
 def measurable_transform_logcdf(op: MeasurableTransform, value, *inputs):
     """Compute the log-CDF graph for a `MeasurabeTransform`."""
@@ -286,9 +268,9 @@ def measurable_transform_logcdf(op: MeasurableTransform, value, *inputs):
     else:
         logccdf = _logccdf_helper(measurable_input, backward_value)
 
-    if isinstance(op.scalar_op, MONOTONICALLY_INCREASING_OPS):
+    if isinstance(op.scalar_op, Add) or getattr(op.scalar_op, "monotonic_increasing", False):
         pass
-    elif isinstance(op.scalar_op, MONOTONICALLY_DECREASING_OPS):
+    elif getattr(op.scalar_op, "monotonic_decreasing", False):
         logcdf = logccdf
     # mul is monotonically increasing for scale > 0, and monotonically decreasing otherwise
     elif isinstance(op.scalar_op, Mul):
@@ -326,9 +308,9 @@ def measurable_transform_icdf(op: MeasurableTransform, value, *inputs):
     if measurable_input.type.dtype.startswith("int"):
         raise NotImplementedError("icdf of transformed discrete variables not implemented")
 
-    if isinstance(op.scalar_op, MONOTONICALLY_INCREASING_OPS):
+    if isinstance(op.scalar_op, Add) or getattr(op.scalar_op, "monotonic_increasing", False):
         pass
-    elif isinstance(op.scalar_op, MONOTONICALLY_DECREASING_OPS):
+    elif getattr(op.scalar_op, "monotonic_decreasing", False):
         value = 1 - value
     elif isinstance(op.scalar_op, Mul):
         [scale] = other_inputs
@@ -442,9 +424,9 @@ def measurable_special_log_to_log(fgraph, node):
     if isinstance(node.op.scalar_op, Log1mexp):
         return [pt.log(1 - pt.exp(inp))]
     if isinstance(node.op.scalar_op, Log2):
-        return [pt.log(inp) / pt.log(2)]
+        return [pt.log(inp) / pt.log(2.0)]
     if isinstance(node.op.scalar_op, Log10):
-        return [pt.log(inp) / pt.log(10)]
+        return [pt.log(inp) / pt.log(10.0)]
 
 
 @node_rewriter([expm1, sigmoid, exp2])
@@ -455,7 +437,7 @@ def measurable_special_exp_to_exp(fgraph, node):
 
     [inp] = node.inputs
     if isinstance(node.op.scalar_op, Exp2):
-        return [pt.exp(pt.log(2) * inp)]
+        return [pt.exp(pt.log(2.0) * inp)]
     if isinstance(node.op.scalar_op, Expm1):
         return [pt.add(pt.exp(inp), -1)]
     if isinstance(node.op.scalar_op, Sigmoid):
@@ -955,7 +937,7 @@ class PowerTransform(Transform):
         inv_power = 1 / self.power
 
         # Note: This fails for value==0
-        res = np.log(np.abs(inv_power)) + (inv_power - 1) * pt.log(pt.abs(value))
+        res = pt.log(abs(inv_power)) + (inv_power - 1) * pt.log(pt.abs(value))
 
         # Powers that don't admit negative values
         if (np.abs(self.power) < 1) or (self.power % 2 == 0):

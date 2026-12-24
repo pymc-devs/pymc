@@ -20,6 +20,7 @@ import numpy as np
 import pytensor.tensor as pt
 
 from numpy.lib.array_utils import normalize_axis_tuple
+from pytensor.assumptions import assume
 from pytensor.graph import Op
 from pytensor.tensor import TensorLike, TensorVariable
 
@@ -186,7 +187,7 @@ class CholeskyCorrTransform(Transform):
     name = "cholesky_corr"
     ndim_supp = 1
 
-    def __init__(self, n, upper: bool = False):
+    def __init__(self, n):
         """
         Initialize the CholeskyCorr transform.
 
@@ -194,12 +195,9 @@ class CholeskyCorrTransform(Transform):
         ----------
         n : int
             Size of the correlation matrix.
-        upper: bool, default False
-            If True, transform to an upper triangular matrix. If False, transform to a lower triangular matrix.
         """
         self.n = n
         self.m = (n * (n + 1)) // 2  # Number of triangular elements
-        self.upper = upper
 
         super().__init__()
 
@@ -229,15 +227,8 @@ class CholeskyCorrTransform(Transform):
         Notes
         -----
         By "spiral order", it is meant that the matrix is filled by jumping between the top and bottom rows, flipping
-        the fill order from left-to-right to right-to-left on each jump. For example, to fill a 4x4 matrix with
-        `order=True`, the matrix is filled in the following order:
-
-        - Row 0, left to right
-        - Row 3, right to left
-        - Row 1, left to right
-        - Row 2, right to left
-
-        When `upper` if False, everything is reversed:
+        the fill order from left-to-right to right-to-left on each jump. For example, to fill a 4x4 matrix, the
+        matrix is filled in the following order:
 
         - Row 3, right to left
         - Row 0, left to right
@@ -256,7 +247,7 @@ class CholeskyCorrTransform(Transform):
 
             tr = CholeskyCorr(n=4)
             x_unconstrained = np.array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
-            tr._fill_triangular_spiral(x_unconstrained, upper=False).eval()
+            tr._fill_triangular_spiral(x_unconstrained, unit_diag=False).eval()
 
             # Out:
             # array([[ 5,  0,  0,  0],
@@ -267,20 +258,16 @@ class CholeskyCorrTransform(Transform):
         x_raveled = pt.as_tensor(x_raveled)
         *batch_shape, _ = x_raveled.shape
         n, m = self.n, self.m
-        upper = self.upper
 
         if unit_diag:
             n = n - 1
 
         tail = x_raveled[..., n:]
 
-        if upper:
-            xc = pt.concatenate([x_raveled, pt.flip(tail, -1)], axis=-1)
-        else:
-            xc = pt.concatenate([tail, pt.flip(x_raveled, -1)], axis=-1)
+        xc = pt.concatenate([tail, pt.flip(x_raveled, -1)], axis=-1)
 
         y = pt.reshape(xc, (*batch_shape, n, n))
-        return pt.triu(y) if upper else pt.tril(y)
+        return pt.tril(y)
 
     def _inverse_fill_triangular_spiral(
         self, x: TensorLike, unit_diag: bool = True
@@ -311,14 +298,8 @@ class CholeskyCorrTransform(Transform):
             m = m - n
             n = n - 1
 
-        upper = self.upper
-
-        if upper:
-            initial_elements = x[..., 0, :]
-            triangular_portion = x[..., 1:, :]
-        else:
-            initial_elements = pt.flip(x[..., -1, :], axis=-1)
-            triangular_portion = x[..., :-1, :]
+        initial_elements = pt.flip(x[..., -1, :], axis=-1)
+        triangular_portion = x[..., :-1, :]
 
         rotated_triangular_portion = pt.flip(triangular_portion, axis=(-1, -2))  # type: ignore[arg-type]
         consolidated_matrix = triangular_portion + rotated_triangular_portion
@@ -466,10 +447,8 @@ class CholeskyCovTransform(Transform):
        the diagonal entries (so ``L_kk > 0``).
     2. Form ``X = L @ L.T``, the SPD matrix.
 
-    The lower-triangular ``L`` produced inside ``backward`` is tagged with
-    ``lower_triangular = True`` so PyTensor's ``cholesky_ldotlt`` rewrite eliminates
-    any subsequent ``cholesky(L @ L.T)`` calls (e.g. inside a Cholesky-based
-    ``Wishart.logp``), avoiding a redundant decomposition at runtime.
+    ``backward`` declares ``L`` lower-triangular so PyTensor's ``cholesky_ldotlt``
+    rewrite can eliminate a redundant ``cholesky(L @ L.T)`` in ``Wishart.logp``.
 
     The Jacobian of the composite map (free reals :math:`\to L \to L L^\top`) is
 
@@ -524,8 +503,7 @@ class CholeskyCovTransform(Transform):
         L_shape = (*value.shape[:-1], n, n)
         L = pt.zeros(L_shape, dtype=value.dtype)
         L = L[..., self.tril_idxs[0], self.tril_idxs[1]].set(value_pos)
-        # Tag L as lower-triangular so cholesky(L @ L.mT) → L is rewritten away.
-        L.tag.lower_triangular = True
+        L = assume(L, lower_triangular=True)
         return L @ L.mT
 
     def forward(self, value, *inputs):

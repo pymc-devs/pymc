@@ -19,8 +19,12 @@ from pytensor.xtensor import as_xtensor
 from pytensor.xtensor import random as pxr
 
 from pymc.dims.distributions.core import VectorDimDistribution
-from pymc.dims.distributions.transforms import SimplexTransform, ZeroSumTransform
-from pymc.distributions.multivariate import ZeroSumNormalRV
+from pymc.dims.distributions.transforms import (
+    CholeskyCorrTransform,
+    SimplexTransform,
+    ZeroSumTransform,
+)
+from pymc.distributions.multivariate import LKJCorrRV, ZeroSumNormalRV
 from pymc.util import UNSET
 
 
@@ -116,6 +120,106 @@ class Dirichlet(VectorDimDistribution):
     @classmethod
     def dist(cls, a, *, core_dims=None, **kwargs):
         return super().dist([a], core_dims=core_dims, **kwargs)
+
+
+class Multinomial(VectorDimDistribution):
+    r"""Multinomial distribution.
+
+    Generalizes the binomial distribution: each of the n independent trials results
+    in exactly one of k possible outcomes, and x_i counts the trials with outcome i.
+
+    .. math::
+
+       f(x \mid n, p) = \frac{n!}{\prod_{i=1}^k x_i!} \prod_{i=1}^k p_i^{x_i}
+
+    ==========  ===========================================
+    Support     :math:`x \in \{0, 1, \ldots, n\}` such that
+                :math:`\sum x_i = n`
+    Mean        :math:`n p_i`
+    Variance    :math:`n p_i (1 - p_i)`
+    Covariance  :math:`-n p_i p_j` for :math:`i \ne j`
+    ==========  ===========================================
+
+    Parameters
+    ----------
+    n : xtensor_like of int
+        Total number of trials. Must not have the core dimension.
+    p : xtensor_like of float
+        Probability of each outcome. Must sum to 1 along the core dimension.
+        Unlike :class:`pymc.Multinomial`, `p` is not checked or rescaled.
+    core_dims : str
+        The core dimension of the distribution, which represents the outcomes.
+        The dimension must be present in `p`.
+    **kwargs
+        Other keyword arguments used to define the distribution.
+
+    Returns
+    -------
+    XTensorVariable
+        An xtensor variable representing the multinomial distribution.
+        The output keeps the core dimension, with counts summing to `n` along it.
+    """
+
+    xrv_op = ptxr.multinomial
+
+    @classmethod
+    def dist(cls, n, p, *, core_dims=None, **kwargs):
+        return super().dist([n, p], core_dims=core_dims, **kwargs)
+
+
+class LKJCorr(VectorDimDistribution):
+    """LKJ distribution over the Cholesky factor of a correlation matrix.
+
+    Parameters
+    ----------
+    eta : xtensor_like
+        Shape parameter (eta > 0) of the LKJ distribution. It cannot have dimensions.
+    core_dims : Sequence of str
+        Two dimensions ``(row, col)`` of equal length ``n``, the size of the correlation matrix.
+    **kwargs
+        Additional keyword arguments used to define the distribution.
+
+    Returns
+    -------
+    XTensorVariable
+        Lower triangular Cholesky factor ``L`` over ``core_dims``, such that ``L @ L.T``
+        follows the LKJ distribution. Pass it as ``chol`` to :class:`MvNormal` with the same
+        ``core_dims``.
+    """
+
+    @classmethod
+    def __new__(
+        cls, *args, core_dims=None, dims=None, default_transform=UNSET, observed=None, **kwargs
+    ):
+        if core_dims is not None:
+            if observed is None and default_transform is UNSET:
+                default_transform = CholeskyCorrTransform(dims=core_dims)
+            # dist reads n from the core dims, so they must be forwarded in `dim_lengths`
+            if dims is None:
+                dims = (..., *core_dims)
+
+        return super().__new__(
+            *args,
+            core_dims=core_dims,
+            dims=dims,
+            default_transform=default_transform,
+            observed=observed,
+            **kwargs,
+        )
+
+    @classmethod
+    def dist(cls, eta, *, core_dims=None, dim_lengths, **kwargs):
+        if not (isinstance(core_dims, tuple | list) and len(core_dims) == 2):
+            raise ValueError("LKJCorr requires 2 core_dims")
+
+        n = dim_lengths[core_dims[0]]
+        return super().dist([n, eta], core_dims=core_dims, dim_lengths=dim_lengths, **kwargs)
+
+    @classmethod
+    def xrv_op(cls, n, eta, core_dims, extra_dims=None, rng=None, **kwargs):
+        core_rv = LKJCorrRV.rv_op(n=n.values, eta=eta.values).owner.op
+        xop = pxr.as_xrv(core_rv, core_inps_dims_map=[(), ()], core_out_dims_map=(0, 1))
+        return xop(n, eta, core_dims=core_dims, extra_dims=extra_dims, rng=rng, **kwargs)
 
 
 class MvNormal(VectorDimDistribution):

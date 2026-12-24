@@ -24,6 +24,8 @@ from pytensor.graph.basic import Variable
 from pytensor.graph.fg import MissingInputError
 from pytensor.tensor.random.basic import BernoulliRV, CategoricalRV
 from pytensor.utils import lazy_scipy_module
+from pytensor.xtensor.shape import Transpose
+from pytensor.xtensor.vectorization import XRV
 from rich.progress import TextColumn
 from rich.table import Column
 
@@ -140,6 +142,16 @@ class MetropolisState(StepMethodState):
     mode: Any = field(metadata={"frozen": True})
 
 
+def _ndim_supp(rv: Variable) -> int:
+    """Return the number of support dimensions, defaulting to one if unknown."""
+    node = rv.owner
+    if isinstance(node.op, Transpose):
+        node = node.inputs[0].owner
+    if isinstance(node.op, XRV):
+        return len(node.op.core_dims[1])
+    return getattr(node.op, "ndim_supp", 1)
+
+
 class Metropolis(ArrayStepShared):
     """Metropolis-Hastings sampling step."""
 
@@ -230,19 +242,12 @@ class Metropolis(ArrayStepShared):
         self.any_discrete = self.discrete.any()
         self.all_discrete = self.discrete.all()
 
-        # Metropolis will try to handle one batched dimension at a time This, however,
-        # is not safe for discrete multivariate distributions (looking at you Multinomial),
-        # due to high dependency among the support dimensions. For continuous multivariate
-        # distributions we assume they are being transformed in a way that makes each
-        # dimension semi-independent.
+        # Elementwise updates can violate support constraints of discrete
+        # multivariate distributions, e.g. the fixed sum of a Multinomial.
         is_scalar = len(initial_values_shape) == 1 and initial_values_shape[0] == ()
         self.elemwise_update = not (
             is_scalar
-            or (
-                self.any_discrete
-                and max(getattr(model.values_to_rvs[var].owner.op, "ndim_supp", 1) for var in vars)
-                > 0
-            )
+            or (self.any_discrete and max(_ndim_supp(model.values_to_rvs[var]) for var in vars) > 0)
         )
         if self.elemwise_update:
             dims = int(sum(np.prod(ivs) for ivs in initial_values_shape))
@@ -311,15 +316,17 @@ class Metropolis(ArrayStepShared):
         else:
             accept_rate = self.delta_logp(q, q0d)
             q, accepted = metrop_select(accept_rate, q, q0d, rng=self.rng)
-            self.accept_rate_iter = accept_rate
+            self.accept_rate_iter[0] = accept_rate
             self.accepted_iter[0] = accepted
             self.accepted_sum += accepted
 
         self.steps_until_tune -= 1
 
+        log_N = np.log(self.accept_rate_iter.shape[0])
+
         stats = {
             "scaling": np.mean(self.scaling),
-            "accept": np.mean(np.exp(self.accept_rate_iter)),
+            "accept": np.exp(special.logsumexp(np.minimum(self.accept_rate_iter, 0)) - log_N),
             "accepted": np.mean(self.accepted_iter),
         }
 

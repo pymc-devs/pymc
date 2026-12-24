@@ -11,14 +11,17 @@ labels: [bug]
 body:
 - type: markdown
   attributes:
-    value: >
-      Thank you for taking the time to file a bug report. Before creating a new
-      issue, please make sure to take a few minutes to check the issue tracker
-      for existing issues about the bug.
+    value: |
+      Please check for existing issues first. For usage questions, use
+      [GitHub Discussions](https://github.com/pymc-devs/pymc/discussions).
+
+      See [Issues and feature requests](https://github.com/pymc-devs/pymc/blob/main/CONTRIBUTING.md#issues-and-feature-requests)
+      and the [AI policy for issues and discussions](https://github.com/pymc-devs/pymc/blob/main/CONTRIBUTING.md#issues-and-discussions).
 
 - type: textarea
   attributes:
     label: "Describe the issue:"
+    description: What did you expect, and what happened instead?
   validations:
     required: true
 
@@ -26,9 +29,7 @@ body:
   attributes:
     label: "Reproduceable code example:"
     description: >
-      A short code example that reproduces the problem/missing feature. It
-      should be self-contained, i.e., can be copy-pasted into the Python
-      interpreter or run as-is via `python myproblem.py`.
+      Include a small, self-contained example we can run as is.
     placeholder: |
       import pymc as pm
       << your code here >>
@@ -67,7 +68,8 @@ body:
   attributes:
     label: "Context for the issue:"
     description: |
-      Please explain how this issue affects your work or why it should be prioritized.
+      If this bug affects your own work, tell us what it blocks or how you work
+      around it. This helps us prioritize.
     placeholder: |
       << your explanation here >>
   validations:

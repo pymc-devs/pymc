@@ -1,6 +1,64 @@
 [build-system]
-requires = ["setuptools", "versioneer[toml]==0.29"]
+requires = ["setuptools>=77", "versioneer[toml]==0.29"]
 build-backend = "setuptools.build_meta"
+
+[project]
+name = "pymc"
+dynamic = ["version"]
+requires-python = ">=3.12,<3.16"
+authors = [{ name = "PyMC Developers", email = "pymc.devs@gmail.com" }]
+description = "Probabilistic Programming in Python: Bayesian Modeling and Probabilistic Machine Learning with PyTensor"
+readme = "README.rst"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Operating System :: OS Independent",
+]
+keywords = [
+    "statistics",
+    "modelling",
+    "inference",
+    "probabilistic-programming",
+    "bayesian-inference",
+    "science",
+]
+dependencies = [
+    "arviz>=1.1.0,<2.0",
+    "better-optimize>=0.5.1,<0.6",
+    "cachetools>=4.2.1,<8",
+    "cloudpickle",
+    "numpy>=1.25.0",
+    "pandas>=0.24.0",
+    "pytensor>=3.4,<3.5",
+    "rich>=13.7.1",
+    "scipy>=1.4.1",
+    "threadpoolctl>=3.1.0,<4.0.0",
+    "typing-extensions>=3.7.4",
+]
+
+[project.optional-dependencies]
+nutpie = [
+    "nutpie>=0.16.10,<1",
+]
+zarr = [
+    "zarr>=3.1.0,<4",
+]
+
+[project.urls]
+repository = "http://github.com/pymc-devs/pymc"
+
+[tool.setuptools.packages.find]
+include = ["pymc*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -45,9 +103,7 @@ ignore = [
   "RUF002", # Docstring contains ambiguous character (such as Greek letters)
   "RUF012", # Mutable class attributes should be annotated with `typing.ClassVar`
   "D100",  # Missing docstring in public module
-  "D101",  # Missing docstring in public class
   "D102",  # Missing docstring in public method
-  "D103",  # Missing docstring in public function
   "D104",  # Missing docstring in public package
   "D105",  # Missing docstring in magic method
   "D401",  # Ignore Umbridge level of control
@@ -55,11 +111,17 @@ ignore = [
 
 [tool.ruff.lint.pydocstyle]
 convention = "numpy"
+ignore-decorators = ["pytensor.graph.rewriting.basic.node_rewriter"]
 
 [tool.ruff.lint.isort]
 lines-between-types = 1
 
 [tool.ruff.lint.extend-per-file-ignores]
+# Require docstrings for public classes and functions in model and sampling.
+"!pymc/{model,sampling}/**" = ["D101", "D103"]
+# Internal transform helpers and multiprocessing machinery.
+"pymc/model/transform/basic.py" = ["D103"]
+"pymc/sampling/parallel.py" = ["D101", "D103"]
 "__init__.py" = [
   "F401", # Module imported but unused
   "F403", # 'from module import *' used; unable to detect undefined names
