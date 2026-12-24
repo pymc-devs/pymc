@@ -509,6 +509,18 @@ class TestDataPyMC:
             pm.Poisson("obs", pm.HalfNormal("lam"), observed=y)
         assert find_constants(model) == {}
 
+    def test_minibatch_observed_data_not_constant(self):
+        with pm.Model() as model:
+            y = pm.Data("y", np.arange(10.0))
+            pm.Normal("obs", pm.Normal("mu"), observed=pm.Minibatch(y, batch_size=2), total_size=10)
+        assert find_constants(model) == {}
+
+    def test_data_behind_a_derived_observation_is_constant(self):
+        with pm.Model() as model:
+            x = pm.Data("x", [1.0, 2.0, 3.0])
+            pm.Normal("y", pm.Normal("mu"), observed=x - x.mean())
+        assert list(find_constants(model)) == ["x"]
+
     def test_predictions_constant_data(self):
         with pm.Model():
             x = pm.Data("x", [1.0, 2.0, 3.0])
