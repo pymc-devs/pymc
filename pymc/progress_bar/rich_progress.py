@@ -150,24 +150,21 @@ class CustomBarColumn(BarColumn):
     """Bar column that recolors on divergences and renders a separator marker."""
 
     def __init__(self, *args, failing_color: str = "red", **kwargs):
+        from matplotlib.colors import to_rgb
+
         self.failing_color = failing_color
-        self.failing_style = Style.parse(failing_color)
+        self.failing_rgb = [int(x * 255) for x in to_rgb(self.failing_color)]
 
         super().__init__(*args, **kwargs)
 
         self.default_complete_style = self.complete_style
         self.default_finished_style = self.finished_style
 
-    def _failing(self, style: Style | str | None) -> Style:
-        if isinstance(style, Style):
-            return style + self.failing_style
-        return self.failing_style
-
     def callbacks(self, task: Task):
         """Update bar color based on failure state."""
         if task.fields["failing"]:
-            self.complete_style = self._failing(self.default_complete_style)
-            self.finished_style = self._failing(self.default_finished_style)
+            self.complete_style = Style.parse("rgb({},{},{})".format(*self.failing_rgb))
+            self.finished_style = Style.parse("rgb({},{},{})".format(*self.failing_rgb))
         else:
             self.complete_style = self.default_complete_style
             self.finished_style = self.default_finished_style
@@ -267,9 +264,9 @@ class RichProgressBackend:
             CustomBarColumn(
                 bar_width=None,
                 table_column=Column("Progress", ratio=2),
-                failing_color="#d62728",
-                complete_style=Style.parse("#1f77b4"),
-                finished_style=Style.parse("#1f77b4"),
+                failing_color="tab:red",
+                complete_style=Style.parse("rgb(31,119,180)"),
+                finished_style=Style.parse("rgb(31,119,180)"),
             ),
             *columns,
             console=Console(theme=theme),
@@ -297,7 +294,7 @@ class RichProgressBackend:
                 total=self.initial_total,
                 task_idx=task_idx,
                 sampling_speed=0,
-                speed_unit=f"{self.step_name.lower()}s/s",
+                speed_unit="draws/s",
                 failing=False,
                 **{stat: value[task_idx] for stat, value in self.progress_stats.items()},
             )
