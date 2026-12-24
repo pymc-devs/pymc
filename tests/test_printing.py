@@ -594,4 +594,3 @@ def test_model_table_truncate_rv():
     assert "alpha_param ~ Normal(0, 1)" in truncated_txt
     assert "CustomDist_custom(alpha_param, beta_param, ...)" in truncated_txt
     assert "delta_param" not in truncated_txt.split("custom ~")[1]
-
