@@ -29,7 +29,8 @@ from typing import (
 import numpy as np
 import xarray
 
-from pytensor.graph import ancestors
+from pytensor.scalar.basic import Cast
+from pytensor.tensor.elemwise import Elemwise
 from pytensor.tensor.sharedvar import SharedVariable
 from rich.progress import Console
 from rich.theme import Theme
@@ -37,6 +38,7 @@ from xarray import Dataset, DataTree
 
 import pymc
 
+from pymc.data import MinibatchOp
 from pymc.model import BaseModel, modelcontext
 from pymc.progress_bar import CustomProgress, default_progress_theme
 from pymc.pytensorf import PointFunc, extract_obs_data
@@ -154,8 +156,20 @@ def find_observations(model: BaseModel) -> dict[str, Var]:
 def find_constants(model: BaseModel) -> dict[str, Var]:
     """If there are constants available, return them as a dictionary."""
     # Observed data belongs only to observed_data, even if it is also used elsewhere in the model.
-    # Discrete observed values reach their data through a Cast, so check all ancestors.
-    observed_data = set(ancestors([model.rvs_to_values[rv] for rv in model.observed_RVs]))
+    # Data that only feeds a derived observation stays constant data, so unwrap the observed value
+    # only through the Cast and Minibatch that `extract_obs_data` also reads through.
+    observed_data = set()
+    for rv in model.observed_RVs:
+        value = model.rvs_to_values[rv]
+        while value.owner is not None:
+            op = value.owner.op
+            if isinstance(op, Elemwise) and isinstance(op.scalar_op, Cast):
+                value = value.owner.inputs[0]
+            elif isinstance(op, MinibatchOp):
+                value = value.owner.inputs[value.owner.outputs.index(value)]
+            else:
+                break
+        observed_data.add(value)
 
     constant_data = {}
     for var in model.data_vars:
