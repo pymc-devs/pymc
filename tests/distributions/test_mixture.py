@@ -1787,15 +1787,21 @@ class TestZeroOneInflatedBetaLogp:
         dist = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, mu=mu, kappa=kappa)
         np.testing.assert_allclose(pm.logp(dist, values).eval(), expected, rtol=1e-6)
 
-    def test_support_point(self):
-        zoi, coi, mu, kappa = 0.2, 0.3, 0.4, 10.0
+    @pytest.mark.parametrize(
+        "zoi, coi, mu, kappa, size",
+        [
+            (0.2, 0.3, 0.4, 10.0, None),
+            (0.2, 0.3, 0.4, 10.0, 5),
+            (0.5, 0.5, 0.5, 8.0, (2, 3)),
+        ],
+    )
+    def test_support_point(self, zoi, coi, mu, kappa, size):
         expected = zoi * coi + (1 - zoi) * mu
-        with pm.Model():
-            dist = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, mu=mu, kappa=kappa)
-            alpha = mu * kappa
-            beta = (1 - mu) * kappa
-            sp = pm.ZeroOneInflatedBeta.support_point(dist, None, zoi, coi, alpha, beta)
-        np.testing.assert_allclose(float(sp), expected, rtol=1e-6)
+        if size is not None:
+            expected = np.full(size, expected)
+        with pm.Model() as model:
+            pm.ZeroOneInflatedBeta("x", zoi=zoi, coi=coi, mu=mu, kappa=kappa, size=size)
+        assert_support_point_is_expected(model, expected)
 
     def test_parameter_constraints(self):
         invalid_params = [
