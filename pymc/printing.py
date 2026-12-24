@@ -387,10 +387,49 @@ def _format_underscore(variable: str) -> str:
     return re.sub(r"(?<!\\)_", r"\\_", variable)
 
 
+def _split_top_level_args(args_str: str) -> list[str]:
+    """Split a comma-separated argument string at top-level commas only."""
+    args: list[str] = []
+    depth = 0
+    start = 0
+    i = 0
+    while i < len(args_str):
+        ch = args_str[i]
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            args.append(args_str[start:i].strip())
+            start = i + 1
+        i += 1
+    args.append(args_str[start:].strip())
+    return args
+
+
+def _truncate_call_expression(expr: str, max_len: int | None) -> str:
+    """Truncate a `name(arg1, arg2, ...)` expression if it exceeds `max_len`."""
+    if max_len is None or len(expr) <= max_len or "(" not in expr or not expr.endswith(")"):
+        return expr
+    prefix, args_str = expr[:-1].split("(", 1)
+    contents = _split_top_level_args(args_str)
+    str_len = 0
+    for show_n, content in enumerate(contents):
+        str_len += len(content) + 2
+        if str_len > max_len:
+            break
+    else:
+        return expr
+    if show_n == 0:
+        return f"{prefix}(...)"
+    return f"{prefix}({', '.join(contents[:show_n])}, ...)"
+
+
 def _variable_expression(
     model: Model,
     var: Variable,
     truncate_deterministic: int | None,
+    truncate_rv: int | None,
     named_vars: set[Variable],
 ) -> str:
     """Get the expression of a variable in a human-readable format."""
@@ -400,20 +439,14 @@ def _variable_expression(
         str_repr = str_for_potential_or_deterministic(var, dist_name="", named_vars=named_vars)
         _, var_expr = str_repr.split(" = ")
         var_expr = var_expr[1:-1]
-        if truncate_deterministic is not None and len(var_expr) > truncate_deterministic:
-            contents = var_expr[2:-1].split(", ")
-            str_len = 0
-            for show_n, content in enumerate(contents):
-                str_len += len(content) + 2
-                if str_len > truncate_deterministic:
-                    break
-            var_expr = f"f({', '.join(contents[:show_n])}, ...)"
+        var_expr = _truncate_call_expression(var_expr, truncate_deterministic)
     elif var in model.potentials:
         var_expr = str_for_potential_or_deterministic(
             var, dist_name="Potential", named_vars=named_vars
         ).split(" ~ ")[1]
     else:
         var_expr = str_for_dist(var, named_vars=named_vars).split(" ~ ")[1]
+        var_expr = _truncate_call_expression(var_expr, truncate_rv)
     return var_expr
 
 
@@ -447,6 +480,7 @@ def model_table(
     *,
     split_groups: bool = True,
     truncate_deterministic: int | None = None,
+    truncate_rv: int | None = None,
     parameter_count: bool = True,
 ) -> Table:
     """Create a rich table with a summary of the model's variables and their expressions.
@@ -460,6 +494,8 @@ def model_table(
         will be separated by a section.
     truncate_deterministic : int | None
         If not None, truncate the expression of deterministic variables that go beyond this length.
+    truncate_rv : int | None
+        If not None, truncate the parameter list of random variables that go beyond this length.
     parameter_count : bool
         If True, add a row with the total number of parameters in the model.
 
@@ -556,7 +592,9 @@ def model_table(
         for var in group:
             var_name = var.name
             sep = f"[b]{' ~' if (var in model.basic_RVs) else ' ='}[/b]"
-            var_expr = _variable_expression(model, var, truncate_deterministic, named_vars)
+            var_expr = _variable_expression(
+                model, var, truncate_deterministic, truncate_rv, named_vars
+            )
             dims_expr = _dims_expression(model, var)
             table.add_row(var_name + sep, var_expr, dims_expr)
 

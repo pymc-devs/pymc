@@ -568,3 +568,30 @@ def test_model_table():
  beta_subject_penalty =  Potential(f(beta_subject))      subject[20]
 """
     assert [s.strip() for s in table_txt.splitlines()] == [s.strip() for s in expected.splitlines()]
+
+
+def test_model_table_truncate_rv():
+    with pm.Model() as model:
+        alpha_param = pm.Normal("alpha_param", mu=0, sigma=1)
+        beta_param = pm.Normal("beta_param", mu=0, sigma=1)
+        gamma_param = pm.Normal("gamma_param", mu=0, sigma=1)
+        delta_param = pm.Normal("delta_param", mu=0, sigma=1)
+        custom = pm.CustomDist(
+            "custom",
+            alpha_param,
+            beta_param,
+            gamma_param,
+            delta_param,
+            dist=lambda a, b, c, d, size=None: a + b + c + d,
+        )
+
+    full_txt = " ".join(table_to_text(model.table(parameter_count=False)).split())
+    assert "CustomDist_custom(alpha_param, beta_param, gamma_param, delta_param)" in full_txt
+
+    truncated_txt = " ".join(
+        table_to_text(model.table(truncate_rv=30, parameter_count=False)).split()
+    )
+    assert "alpha_param ~ Normal(0, 1)" in truncated_txt
+    assert "CustomDist_custom(alpha_param, beta_param, ...)" in truncated_txt
+    assert "delta_param" not in truncated_txt.split("custom ~")[1]
+
