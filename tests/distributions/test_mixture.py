@@ -1855,28 +1855,22 @@ class TestZeroOneInflatedBetaLogp:
         mu, kappa = 0.4, 10.0
         alpha = mu * kappa
         beta = (1 - mu) * kappa
-        for v in [0.2, 0.5, 0.8]:
-            expected = st.beta.logpdf(v, alpha, beta)
-            with pm.Model():
-                dist = pm.ZeroOneInflatedBeta.dist(zoi=0.0, coi=0.5, mu=mu, kappa=kappa)
-                got = pm.logp(dist, v).eval()
-            np.testing.assert_allclose(got, expected, rtol=1e-6, err_msg=f"Mismatch at value={v}")
+        values = np.array([0.2, 0.5, 0.8])
+        expected = st.beta.logpdf(values, alpha, beta)
+        dist = pm.ZeroOneInflatedBeta.dist(zoi=0.0, coi=0.5, mu=mu, kappa=kappa)
+        np.testing.assert_allclose(pm.logp(dist, values).eval(), expected, rtol=1e-6)
 
     def test_zoib_mu_kappa_matches_alpha_beta(self):
         mu, kappa = 0.4, 10.0
         alpha = mu * kappa
         beta = (1 - mu) * kappa
         zoi, coi = 0.3, 0.4
-        for v in [0.0, 0.5, 1.0]:
-            with pm.Model():
-                dist_mk = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, mu=mu, kappa=kappa)
-                logp_mk = pm.logp(dist_mk, v).eval()
-            with pm.Model():
-                dist_ab = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, alpha=alpha, beta=beta)
-                logp_ab = pm.logp(dist_ab, v).eval()
-            np.testing.assert_allclose(
-                logp_mk, logp_ab, rtol=1e-6, err_msg=f"Mismatch at value={v}"
-            )
+        values = np.array([0.0, 0.5, 1.0])
+        dist_mk = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, mu=mu, kappa=kappa)
+        dist_ab = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, alpha=alpha, beta=beta)
+        np.testing.assert_allclose(
+            pm.logp(dist_mk, values).eval(), pm.logp(dist_ab, values).eval(), rtol=1e-6
+        )
 
     def test_zoib_vectorized(self):
         zoi = np.array([0.1, 0.2, 0.3])
@@ -1884,9 +1878,8 @@ class TestZeroOneInflatedBetaLogp:
         mu = np.array([0.3, 0.5, 0.7])
         kappa = np.array([10.0, 15.0, 20.0])
         values = np.array([0.0, 0.5, 1.0])
-        with pm.Model():
-            dist = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, mu=mu, kappa=kappa)
-            logp = pm.logp(dist, values).eval()
+        dist = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, mu=mu, kappa=kappa)
+        logp = pm.logp(dist, values).eval()
         assert logp.shape == (3,)
         assert np.all(np.isfinite(logp))
 
