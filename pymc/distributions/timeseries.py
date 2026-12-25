@@ -235,7 +235,7 @@ class RandomWalk(Distribution):
             shape=shape,
             dims=dims,
             observed=observed,
-            support_shape_offset=1,
+            support_shape_offset=(1,) + (0,) * dist_ndim_supp,
             ndim_supp=dist_ndim_supp + 1,
         )
         if support_shape is not None:

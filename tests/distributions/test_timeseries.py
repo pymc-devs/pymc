@@ -450,6 +450,18 @@ class TestPredefinedRandomWalk:
                     raise ValueError
         assert draw(mv, draws=5).shape == (5, 10, 7, 3)
 
+    def test_mvgaussian_dims_support_shape(self):
+        with pm.Model(coords={"time": range(5), "series": range(3)}):
+            x = MvGaussianRandomWalk(
+                "x",
+                mu=np.zeros(3),
+                cov=np.eye(3),
+                init_dist=pm.MvNormal.dist(np.zeros(3), np.eye(3)),
+                dims=("time", "series"),
+            )
+        fn = pytensor.function([], x.shape, mode=pytensor.compile.Mode(optimizer=None))
+        np.testing.assert_array_equal(fn(), [5, 3])
+
     @pytest.mark.parametrize("param", ["scale", "chol", "tau"])
     def test_mvstudentt(self, param):
         x = MvStudentTRandomWalk.dist(
