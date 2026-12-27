@@ -15,7 +15,9 @@
 import re
 
 import numpy as np
+import pytest
 
+from pytensor.tensor import scalar
 from pytensor.tensor.random import normal
 from rich.console import Console
 from rich.table import Table
@@ -568,3 +570,104 @@ def test_model_table():
  beta_subject_penalty =  Potential(f(beta_subject))      subject[20]
 """
     assert [s.strip() for s in table_txt.splitlines()] == [s.strip() for s in expected.splitlines()]
+
+
+@pytest.fixture
+def regression_model():
+    with Model() as model:
+        x = Data("x_data", [[1.0, 2.0], [2.0, 3.0]])
+        intercept = Normal("intercept")
+        slope = Normal("slope")
+        mu = Deterministic("mu_est", intercept + slope * x)
+        Deterministic("total_mu", mu.sum(axis=0))
+        Normal("y", mu, 1, observed=[[0.5, 1.5], [1.5, 2.5]])
+        Potential("penalty", -(slope**2))
+    return model
+
+
+def test_deterministic_expression_model_repr(regression_model):
+    text = regression_model.str_repr(deterministic_exprs=True)
+    assert "mu_est = (intercept + (slope * x_data))" in text
+    assert "total_mu = sum(mu_est, axis=(0,))" in text
+    assert "penalty ~ (-(slope ** 2.0))" in text
+    assert "y ~ Normal(mu_est, 1)" in text
+
+
+def test_deterministic_expression_model_latex(regression_model):
+    tex = regression_model.str_repr(formatting="latex", deterministic_exprs=True)
+    assert r"\text{mu\_est} &= &" in tex
+    assert r"\text{intercept} + " in tex
+    assert r"\text{slope} \cdot \text{x\_data}" in tex
+    assert r"\text{total\_mu} &= &\sum_{0}\left(\text{mu\_est}\right)" in tex
+    assert r"\text{penalty} &\sim &" in tex
+    assert r"-{\text{slope}}^{2.0}" in tex
+
+
+@pytest.mark.parametrize("formatting", ["plain", "latex"])
+def test_deterministic_expression_repr_is_opt_in(regression_model, formatting):
+    model = regression_model
+    default = model.str_repr(formatting=formatting)
+    assert "Deterministic(f(" in default or r"\operatorname{Deterministic}(f(" in default
+    assert "Potential(f(" in default or r"\operatorname{Potential}(f(" in default
+
+    without_params = model.str_repr(formatting=formatting, include_params=False)
+    assert without_params == model.str_repr(
+        formatting=formatting, include_params=False, deterministic_exprs=True
+    )
+
+
+def test_standalone_deterministic_and_potential_expressions(regression_model):
+    mu = regression_model["total_mu"]
+    penalty = regression_model["penalty"]
+    mu_text = mu.str_repr(deterministic_exprs=True)
+    mu_tex = mu.str_repr(formatting="latex", deterministic_exprs=True)
+    penalty_text = penalty.str_repr(deterministic_exprs=True)
+    assert mu_text == "total_mu = sum(mu_est, axis=(0,))"
+    assert r"\sum_{0}\left(\text{mu\_est}\right)" in mu_tex
+    assert penalty_text == "penalty ~ (-(slope ** 2.0))"
+
+
+@pytest.mark.parametrize("formatting", ["plain", "latex"])
+def test_deterministic_expression_with_anonymous_distribution(formatting):
+    with Model() as model:
+        mu = Normal("mu")
+        scale = Data("scale", 2.0)
+        Deterministic("prediction", mu + Normal.dist(scalar("offset"), scale))
+
+    text = model.str_repr(formatting=formatting, deterministic_exprs=True)
+    normal_term = (
+        "mu + Normal(offset, scale)"
+        if formatting == "plain"
+        else r"\text{mu} + \operatorname{Normal}(\text{offset},~\text{scale})"
+    )
+    assert normal_term in text
+    assert "RNG" not in text
+
+
+def test_deterministic_expression_matches_model_variables_by_identity():
+    with Model() as model:
+        mu = Normal("mu")
+        other = scalar("offset") + 1
+        other.name = "mu"
+        Deterministic("prediction", mu + other)
+
+    assert "prediction = (mu + (offset + 1.0))" in model.str_repr(deterministic_exprs=True)
+
+
+@pytest.mark.parametrize("graph", ["shared", "deep"])
+@pytest.mark.parametrize("formatting", ["plain", "latex"])
+def test_deterministic_expression_size_is_bounded(graph, formatting):
+    with Model() as model:
+        s = HalfNormal("s")
+        value = s
+        if graph == "shared":
+            for _ in range(12):
+                value = value + value
+        else:
+            for _ in range(256):
+                value = value + 1
+        Deterministic("large", value)
+
+    text = model.str_repr(formatting=formatting, deterministic_exprs=True)
+    placeholder = "large = f(s)" if formatting == "plain" else r"\text{large} &= &f(\text{s})"
+    assert placeholder in text

@@ -23,10 +23,14 @@ import numpy as np
 import pytensor.tensor as pt
 
 from pytensor.compile import SharedVariable
+from pytensor.compile.ops import ViewOp
 from pytensor.graph.basic import Constant, Variable
-from pytensor.graph.traversal import walk
+from pytensor.graph.op import HasInnerGraph
+from pytensor.graph.traversal import ancestors, walk
 from pytensor.graph.type import HasShape
+from pytensor.printing import ConstantPrinter, IgnorePrinter, Printer
 from pytensor.tensor.elemwise import DimShuffle
+from pytensor.tensor.random.op import RNGConsumerOp
 from pytensor.tensor.random.type import RandomType
 from pytensor.tensor.type_other import NoneTypeT
 from pytensor.tensor.variable import TensorVariable
@@ -46,6 +50,19 @@ __all__ = [
 ]
 
 
+def _dist_params(dist: Variable):
+    try:
+        return dist.owner.op.dist_params(dist.owner)
+    except Exception:
+        # Can happen with SymbolicRandomVariable without extended_signature
+        return [x for x in dist.owner.inputs if not isinstance(x.type, RandomType | NoneTypeT)]
+
+
+def _dist_name(dist: Variable, formatting: str) -> str:
+    names = getattr(dist.owner.op, "_print_name", None)
+    return names[formatting == "latex"] if names is not None else "Unknown"
+
+
 def str_for_dist(
     dist: Variable,
     formatting: str = "plain",
@@ -60,26 +77,13 @@ def str_for_dist(
     if named_vars is None:
         named_vars = set()
 
-    dist_op = dist.owner.op
-
     if include_params:
-        try:
-            dist_args = dist.owner.op.dist_params(dist.owner)
-        except Exception:
-            # Can happen with SymbolicRandomVariable without extended_signature
-            dist_args = [
-                x for x in dist.owner.inputs if not isinstance(x.type, RandomType | NoneTypeT)
-            ]
-
         dist_args_str = [
-            _str_for_input_var(a, formatting=formatting, named_vars=named_vars) for a in dist_args
+            _str_for_input_var(a, formatting=formatting, named_vars=named_vars)
+            for a in _dist_params(dist)
         ]
 
-    if (print_name := getattr(dist_op, "_print_name", None)) is not None:
-        dist_name = print_name[formatting == "latex"]
-    else:
-        dist_name = "Unknown"
-
+    dist_name = _dist_name(dist, formatting)
     print_name = dist.name
 
     if "latex" in formatting:
@@ -139,11 +143,22 @@ def str_for_data_var(
             return rf"{print_name} = Data"
 
 
-def str_for_model(model: Model, formatting: str = "plain", include_params: bool = True) -> str:
+def str_for_model(
+    model: Model,
+    formatting: str = "plain",
+    include_params: bool = True,
+    deterministic_exprs: bool = False,
+) -> str:
     """Make a human-readable string representation of Model.
 
     This lists all random variables and their distributions, optionally
     including parameter values.
+
+    Set ``deterministic_exprs=True`` to show symbolic expressions for
+    Deterministics and Potentials when ``include_params`` is True.
+    Named model variables appear by name in these expressions. Very large
+    expressions and operations with inner graphs, such as Scan, retain the
+    compact summary.
     """
     named_vars: set[Variable] = set()
     named_vars.update(model.data_vars)
@@ -161,6 +176,7 @@ def str_for_model(model: Model, formatting: str = "plain", include_params: bool 
         formatting=formatting,
         include_params=include_params,
         named_vars=named_vars,
+        deterministic_exprs=deterministic_exprs,
     )
     sfdv = partial(str_for_data_var, formatting=formatting, include_params=include_params)
 
@@ -175,12 +191,17 @@ def str_for_model(model: Model, formatting: str = "plain", include_params: bool 
     if not var_reprs:
         return ""
     if "latex" in formatting:
-        var_reprs = [_format_underscore(x) for x in var_reprs]
+        # Expression printers escape names and use underscores for mathematical subscripts.
+        expressions = (
+            set(det_reprs + potential_reprs) if deterministic_exprs and include_params else set()
+        )
         formatted = []
         for var_repr in var_reprs:
             if var_repr is None:
                 continue
             s = var_repr.strip("$")
+            if var_repr not in expressions:
+                s = _format_underscore(s)
             if r"\sim" in s:
                 s = s.replace(r"\sim", r"&\sim &", 1)
             else:
@@ -213,18 +234,29 @@ def str_for_potential_or_deterministic(
     include_params: bool = True,
     dist_name: str = "Deterministic",
     named_vars: set[Variable] | None = None,
+    deterministic_exprs: bool = False,
 ) -> str:
     """Make a human-readable string representation of a Deterministic or Potential in a model.
 
     This can be either LaTeX or plain, optionally with distribution parameter
     values included.
-    """
-    if named_vars is None:
-        named_vars = set()
 
+    Set ``deterministic_exprs=True`` to show the symbolic expression when
+    ``include_params`` is True. With no ``named_vars`` supplied, any named input
+    is printed by name. Large or deeply nested expressions use the compact
+    summary.
+    """
     print_name = var.name if var.name is not None else "<unnamed>"
     sep_plain = "~" if dist_name == "Potential" else "="
     sep_latex = r"\sim" if dist_name == "Potential" else "="
+    if deterministic_exprs and include_params:
+        expr = _str_for_expression_body(var, formatting, named_vars)
+        if "latex" in formatting:
+            return rf"${_str_for_name(print_name, formatting)} {sep_latex} {expr}$"
+        return f"{print_name} {sep_plain} {expr}"
+
+    if named_vars is None:
+        named_vars = set()
     if "latex" in formatting:
         print_name = r"\text{" + _latex_escape(print_name.strip("$")) + "}"
         if include_params:
@@ -323,6 +355,84 @@ def _str_for_expression(var: Variable, formatting: str, named_vars: set[Variable
         )
     else:
         return r"f(" + ", ".join([n.strip("$") for n in names]) + ")"
+
+
+class _ModelVariablePrinter(Printer):
+    """Keep references consistent with PyMC names, including Greek letters."""
+
+    def __init__(self, formatting: str):
+        self.formatting = formatting
+
+    def process(self, var, pstate):
+        name = var.name if var.name is not None else f"<{var.type}>"
+        return _str_for_name(name, self.formatting)
+
+
+class _DistributionPrinter(Printer):
+    """Show the parameters of an inline distribution without its RNG or size."""
+
+    def __init__(self, formatting: str):
+        self.formatting = formatting
+
+    def process(self, var, pstate):
+        args = (pstate.pprinter.process(arg, pstate) for arg in _dist_params(var))
+        sep = ",~" if "latex" in self.formatting else ", "
+        return f"{_dist_name(var, self.formatting)}({sep.join(args)})"
+
+
+def _can_expand(var: Variable, named_vars: set[Variable]) -> bool:
+    # Count occurrences because each use of a shared expression repeats its
+    # text. Limit depth as well because the printers recurse.
+    stack = [(var, 0)]
+    for _ in range(1000):
+        if not stack:
+            return True
+        node, depth = stack.pop()
+        if depth > 64:
+            return False
+        if node.owner is None or (depth and node.name is not None and node in named_vars):
+            continue
+        if isinstance(node.owner.op, RNGConsumerOp):
+            inputs = _dist_params(node)
+        elif isinstance(node.owner.op, HasInnerGraph):
+            # A Scan's outer inputs describe its buffers and omit the loop body.
+            return False
+        else:
+            inputs = node.owner.inputs
+        stack.extend((arg, depth + 1) for arg in inputs)
+    return not stack
+
+
+def _str_for_expression_body(
+    var: Variable, formatting: str, named_vars: set[Variable] | None
+) -> str:
+    from pytensor.printing import latex_pprint, pprint
+
+    if named_vars is None:
+        named_vars = {v for v in ancestors([var]) if v.name is not None}
+    if not _can_expand(var, named_vars):
+        summary = _str_for_expression(var, formatting, named_vars)
+        return _format_underscore(summary) if "latex" in formatting else summary
+
+    printer = (latex_pprint if "latex" in formatting else pprint).clone()
+    printer.leaf_printer = _ModelVariablePrinter(formatting)
+    printer.assign(ViewOp, IgnorePrinter())
+    printer.assign(
+        lambda _, r: isinstance(r.owner_op, RNGConsumerOp), _DistributionPrinter(formatting)
+    )
+    printer.assign(
+        lambda _, r: isinstance(r, Constant) and isinstance(r.data, np.ndarray) and r.data.size > 4,
+        ConstantPrinter(
+            lambda data: _str_for_name(f"<constant {data.dtype} {data.shape}>", formatting)
+        ),
+    )
+    return printer(var, named_leaves=named_vars)
+
+
+def _str_for_name(name: str, formatting: str) -> str:
+    if "latex" in formatting:
+        return rf"\text{{{_format_underscore(_latex_escape(name.strip('$')))}}}"
+    return name
 
 
 def _latex_text_format(text: str) -> str:
