@@ -25,6 +25,8 @@ from pytensor.tensor import TensorVariable
 from pytensor.tensor.random.op import RandomVariable
 from scipy.special import logsumexp
 
+import pymc as pm
+
 from pymc.distributions import (
     Beta,
     Categorical,
@@ -60,6 +62,7 @@ from pymc.distributions.shape_utils import change_dist_size, to_tuple
 from pymc.distributions.transforms import _default_transform
 from pymc.logprob.basic import logp
 from pymc.logprob.transforms import IntervalTransform, LogTransform, SimplexTransform
+from pymc.logprob.utils import ParameterValueError
 from pymc.math import expand_packed_triangular
 from pymc.model import Model
 from pymc.pytensorf import floatX
@@ -71,6 +74,7 @@ from pymc.sampling.forward import (
 from pymc.sampling.mcmc import sample
 from pymc.step_methods import Metropolis
 from pymc.testing import (
+    BaseTestDistributionRandom,
     Domain,
     Nat,
     NatSmall,
@@ -1754,3 +1758,169 @@ class TestHurdleDistributions:
         dlogp_val = dlogp_fn(ip)
 
         assert not np.any(np.isnan(dlogp_val)), f"dlogp contains NaN: {dlogp_val}"
+
+
+class TestZeroOneInflatedBeta(BaseTestDistributionRandom):
+    pymc_dist = pm.ZeroOneInflatedBeta
+    pymc_dist_params = {"zoi": 0.3, "coi": 0.4, "mu": 0.5, "kappa": 10.0}
+    expected_rv_op_params = {"zoi": 0.3, "coi": 0.4, "a": 5.0, "b": 5.0}
+    size = 15
+    checks_to_run = [
+        "check_pymc_params_match_rv_op",
+        "check_rv_size",
+    ]
+
+
+class TestZeroOneInflatedBetaLogp:
+    def test_logp(self):
+        zoi, coi, mu, kappa = 0.3, 0.4, 0.4, 10.0
+        alpha = mu * kappa
+        beta = (1 - mu) * kappa
+        cases = [
+            (0.0, np.log(zoi) + np.log1p(-coi)),
+            (1.0, np.log(zoi) + np.log(coi)),
+        ] + [
+            (v, np.log1p(-zoi) + st.beta.logpdf(v, alpha, beta)) for v in (0.1, 0.3, 0.5, 0.7, 0.9)
+        ]
+        values = np.array([c[0] for c in cases])
+        expected = np.array([c[1] for c in cases])
+        dist = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, mu=mu, kappa=kappa)
+        np.testing.assert_allclose(pm.logp(dist, values).eval(), expected, rtol=1e-6)
+
+    @pytest.mark.parametrize(
+        "zoi, coi, mu, kappa, size",
+        [
+            (0.2, 0.3, 0.4, 10.0, None),
+            (0.2, 0.3, 0.4, 10.0, 5),
+            (0.5, 0.5, 0.5, 8.0, (2, 3)),
+        ],
+    )
+    def test_support_point(self, zoi, coi, mu, kappa, size):
+        expected = zoi * coi + (1 - zoi) * mu
+        if size is not None:
+            expected = np.full(size, expected)
+        with pm.Model() as model:
+            pm.ZeroOneInflatedBeta("x", zoi=zoi, coi=coi, mu=mu, kappa=kappa, size=size)
+        assert_support_point_is_expected(model, expected)
+
+    def test_parameter_constraints(self):
+        invalid_params = [
+            {"zoi": -0.5, "coi": 0.4, "mu": 0.5, "kappa": 10},
+            {"zoi": 1.5, "coi": 0.4, "mu": 0.5, "kappa": 10},
+            {"zoi": 0.3, "coi": -0.5, "mu": 0.5, "kappa": 10},
+            {"zoi": 0.3, "coi": 1.5, "mu": 0.5, "kappa": 10},
+            {"zoi": 0.3, "coi": 0.4, "alpha": -1.0, "beta": 5.0},
+            {"zoi": 0.3, "coi": 0.4, "alpha": 5.0, "beta": -1.0},
+            {"zoi": 0.3, "coi": 0.4, "mu": 0.5, "kappa": -10},
+        ]
+        for params in invalid_params:
+            logp_term = pm.logp(pm.ZeroOneInflatedBeta.dist(**params), 0.5)
+            with pytest.raises(ParameterValueError):
+                logp_term.eval()
+
+        valid_params = [
+            {"zoi": 0.0, "coi": 0.4, "mu": 0.5, "kappa": 10},
+            {"zoi": 1.0, "coi": 0.4, "mu": 0.5, "kappa": 10},
+            {"zoi": 0.3, "coi": 0.0, "mu": 0.5, "kappa": 10},
+            {"zoi": 0.3, "coi": 1.0, "mu": 0.5, "kappa": 10},
+        ]
+        for params in valid_params:
+            pm.logp(pm.ZeroOneInflatedBeta.dist(**params), 0.5).eval()
+
+    def test_incompatible_parametrization_raises(self):
+        with pytest.raises(ValueError, match="Incompatible parametrization"):
+            pm.ZeroOneInflatedBeta.dist(zoi=0.8, coi=0.25, mu=0.5, kappa=10, alpha=5, beta=5)
+
+    def test_zib_special_case(self):
+        dist = pm.ZeroOneInflatedBeta.dist(zoi=0.5, coi=0.0, mu=0.5, kappa=10)
+        samples = pm.draw(dist, draws=1000, random_seed=42)
+        assert np.sum(samples == 1.0) == 0
+
+    def test_oib_special_case(self):
+        dist = pm.ZeroOneInflatedBeta.dist(zoi=0.5, coi=1.0, mu=0.5, kappa=10)
+        samples = pm.draw(dist, draws=1000, random_seed=42)
+        assert np.sum(samples == 0.0) == 0
+
+    def test_high_zoi_produces_many_boundaries(self):
+        dist = pm.ZeroOneInflatedBeta.dist(zoi=0.9, coi=0.5, mu=0.5, kappa=10)
+        samples = pm.draw(dist, draws=2000, random_seed=42)
+        prop_boundary = np.mean((samples == 0.0) | (samples == 1.0))
+        assert 0.83 < prop_boundary < 0.95
+
+    def test_zoib_both_boundaries(self):
+        dist = pm.ZeroOneInflatedBeta.dist(zoi=0.5, coi=0.5, mu=0.5, kappa=10)
+        samples = pm.draw(dist, draws=5000, random_seed=42)
+        prop_zeros = np.mean(samples == 0.0)
+        prop_ones = np.mean(samples == 1.0)
+        prop_interior = np.mean((samples > 0.0) & (samples < 1.0))
+        assert 0.18 < prop_zeros < 0.32
+        assert 0.18 < prop_ones < 0.32
+        assert 0.43 < prop_interior < 0.57
+
+    def test_zoib_reduces_to_beta(self):
+        mu, kappa = 0.4, 10.0
+        alpha = mu * kappa
+        beta = (1 - mu) * kappa
+        values = np.array([0.2, 0.5, 0.8])
+        expected = st.beta.logpdf(values, alpha, beta)
+        dist = pm.ZeroOneInflatedBeta.dist(zoi=0.0, coi=0.5, mu=mu, kappa=kappa)
+        np.testing.assert_allclose(pm.logp(dist, values).eval(), expected, rtol=1e-6)
+
+    def test_zoib_mu_kappa_matches_alpha_beta(self):
+        mu, kappa = 0.4, 10.0
+        alpha = mu * kappa
+        beta = (1 - mu) * kappa
+        zoi, coi = 0.3, 0.4
+        values = np.array([0.0, 0.5, 1.0])
+        dist_mk = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, mu=mu, kappa=kappa)
+        dist_ab = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, alpha=alpha, beta=beta)
+        np.testing.assert_allclose(
+            pm.logp(dist_mk, values).eval(), pm.logp(dist_ab, values).eval(), rtol=1e-6
+        )
+
+    def test_zoib_vectorized(self):
+        zoi = np.array([0.1, 0.2, 0.3])
+        coi = np.array([0.3, 0.4, 0.5])
+        mu = np.array([0.3, 0.5, 0.7])
+        kappa = np.array([10.0, 15.0, 20.0])
+        values = np.array([0.0, 0.5, 1.0])
+        dist = pm.ZeroOneInflatedBeta.dist(zoi=zoi, coi=coi, mu=mu, kappa=kappa)
+        logp = pm.logp(dist, values).eval()
+        assert logp.shape == (3,)
+        assert np.all(np.isfinite(logp))
+
+    def test_zero_one_inflated_beta_logp(self):
+        def zoib_logp(value, zoi, coi, alpha, beta):
+            if value == 0:
+                return np.log(zoi) + np.log1p(-coi)
+            elif value == 1:
+                return np.log(zoi) + np.log(coi)
+            else:
+                return np.log1p(-zoi) + st.beta.logpdf(value, alpha, beta)
+
+        def zoib_logcdf(value, zoi, coi, alpha, beta):
+            if value < 0:
+                return -np.inf
+            elif value == 0:
+                return np.log(zoi * (1 - coi))
+            elif value < 1:
+                return np.log(zoi * (1 - coi) + (1 - zoi) * st.beta.cdf(value, alpha, beta))
+            else:
+                return 0.0
+
+        check_logp(
+            pm.ZeroOneInflatedBeta,
+            Unit,
+            {"zoi": Unit, "coi": Unit, "alpha": Rplus, "beta": Rplus},
+            zoib_logp,
+        )
+        check_logcdf(
+            pm.ZeroOneInflatedBeta,
+            Unit,
+            {"zoi": Unit, "coi": Unit, "alpha": Rplus, "beta": Rplus},
+            zoib_logcdf,
+            # ZOIB assigns point masses at 0 and 1
+            # Thus survival at the lower edge is 1 - P(y=0), not 1.
+            # The check assumes continuous tails.
+            check_support_endpoints=False,
+        )
