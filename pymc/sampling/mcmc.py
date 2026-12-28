@@ -828,9 +828,12 @@ def sample(
 
     The NUTS step method has several options including:
 
-        * target_accept : float in [0, 1]. The step size is tuned such that we
-          approximate this acceptance rate. Higher values like 0.9 or 0.95 often
-          work better for problematic posteriors. This argument can be passed directly to sample.
+        * target_accept : float in (0, 1). The default is 0.8 for PyMC, NumPyro,
+          and BlackJAX. The nutpie sampler uses its own default.
+          NUTS adjusts the step size during tuning to approach this acceptance
+          rate. Higher targets, such as 0.9 or 0.95, lead to smaller step sizes
+          and can reduce divergences. You can pass ``target_accept`` directly
+          to ``pm.sample``.
         * max_treedepth : The maximum depth of the trajectory tree
         * step_scale : float, default 0.25
           The initial guess for the step size scaled down by :math:`1/n**(1/4)`,
