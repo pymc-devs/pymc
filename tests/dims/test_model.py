@@ -14,6 +14,7 @@
 import numpy as np
 import pytest
 
+from pytensor.xtensor import as_xtensor
 from pytensor.xtensor.type import XTensorConstant, XTensorSharedVariable, XTensorType
 from xarray import DataArray
 
@@ -313,3 +314,33 @@ def test_model_table_xtensor_without_registered_dims():
     det =  f(beta)       [5]
 """
     assert [s.rstrip() for s in text.splitlines()] == expected.splitlines()
+
+
+@pytest.mark.parametrize(
+    "start",
+    (
+        DataArray([0.2, 0.5, 0.8], dims="group", coords={"group": ["a", "b", "c"]}),
+        as_xtensor(np.array([0.2, 0.5, 0.8]), dims=("group",)),
+    ),
+    ids=("dataarray", "xtensor"),
+)
+def test_initial_point_initval_with_dims(start):
+    coords = {"group": ["a", "b", "c"]}
+    with pm.Model(coords=coords) as model:
+        p = pmd.Beta("p", alpha=2.0, beta=2.0, dims="group")
+        model.set_initval(p, start)
+
+    expected = np.log([0.2, 0.5, 0.8]) - np.log1p(-np.array([0.2, 0.5, 0.8]))
+    np.testing.assert_allclose(model.initial_point()["p_logodds__"], expected)
+
+
+def test_initial_point_initval_with_dims_transposed():
+    coords = {"a": ["a0", "a1"], "b": ["b0", "b1", "b2"]}
+    start = DataArray(np.arange(6.0).reshape(3, 2), dims=("b", "a"), coords=coords)
+    with pm.Model(coords=coords) as model:
+        x = pmd.Normal("x", mu=0.0, sigma=1.0, dims=("a", "b"))
+        model.set_initval(x, start)
+
+    ip = model.initial_point()["x"]
+    assert ip.shape == (2, 3)
+    np.testing.assert_allclose(ip, start.transpose("a", "b").values)
