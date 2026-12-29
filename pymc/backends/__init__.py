@@ -100,7 +100,6 @@ class _ZarrTraceBase:
     straces: Sequence[BaseTrace]
 
     def init_trace(self, *args, **kwargs) -> None: ...
-    def split_warmup_groups(self) -> None: ...
 
 
 HAS_MCB = importlib.util.find_spec("mcbackend") is not None
