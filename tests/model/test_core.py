@@ -894,6 +894,18 @@ def test_xarray_coord_values_unwrapped(coords_dict):
         assert isinstance(coord, tuple)
         assert not isinstance(coord[0], xr.DataArray)
 
+        # Check that set_dim unwraps coordinates.
+        reversed_coord = ds.coords[key][::-1]
+        m.set_dim(key, len(reversed_coord), coord_values=reversed_coord)
+        assert not isinstance(m.coords[key][0], xr.DataArray)
+        assert m.coords[key] == tuple(coords_dict[key][::-1])
+
+        # Check that set_data unwraps coordinates.
+        pm.Data("x", np.zeros(len(reversed_coord)), dims=key)
+        pm.set_data({"x": np.ones(len(reversed_coord))}, coords=ds.coords)
+        assert not isinstance(m.coords[key][0], xr.DataArray)
+        assert m.coords[key] == tuple(coords_dict[key])
+
 
 class TestSetUpdateCoords:
     def test_shapeerror_from_set_data_dimensionality(self):
