@@ -403,7 +403,7 @@ def check_dist_not_registered(dist, model=None):
     from pymc.model import modelcontext
 
     try:
-        model = modelcontext(None)
+        model = modelcontext(model)
     except (TypeError, BlockModelAccessError):
         pass
     else:
