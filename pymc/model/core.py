@@ -1016,6 +1016,9 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
             Must be provided for all named dimensions that change in length
             and already have coordinate values.
         """
+        self._set_data(name, values, coords, {})
+
+    def _set_data(self, name, values, coords, updating):
         shared_object = self[name]
         if not isinstance(shared_object, SharedVariable):
             frozen_hint = (
@@ -1032,7 +1035,7 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
         if isinstance(values, list):
             values = np.array(values)
         values = convert_observed_data(values)
-        dims = self.named_vars_to_dims.get(name, None) or ()
+        dims = self.named_vars_to_dims.get(shared_object.name) or ()
         coords = coords or {}
 
         if values.ndim != shared_object.ndim:
@@ -1093,19 +1096,44 @@ class BaseModel(WithMemoization, metaclass=ContextMeta):
                     length_belongs_to = length_tensor_origin.owner.inputs[0]
 
                     if length_belongs_to is shared_object:
-                        # This is the shared variable that's being updated!
-                        # No surprise it's changing.
-                        pass
+                        for other in self.data_vars:
+                            if other is shared_object:
+                                continue
+                            other_dims = self.named_vars_to_dims.get(other.name) or ()
+                            if dname not in other_dims or not isinstance(other, SharedVariable):
+                                continue
+                            other_values = (
+                                updating[other.name]
+                                if other.name in updating
+                                else other.get_value(borrow=True)
+                            )
+                            shape = np.shape(other_values)
+                            if (
+                                len(shape) == len(other_dims)
+                                and shape[other_dims.index(dname)] != new_length
+                            ):
+                                warnings.warn(
+                                    f"Resizing dimension '{dname}' leaves variable '{other.name}' "
+                                    "with a different length. Remember to update it as well.",
+                                    ShapeWarning,
+                                    stacklevel=3,
+                                )
                     elif isinstance(length_belongs_to, SharedVariable):
-                        # The dimension is mutable through a SharedVariable other than the one being modified.
-                        # But the other variable was not yet re-sized! Warn the user to do that!
-                        warnings.warn(
-                            f"You are resizing a variable with dimension '{dname}' which was initialized "
-                            f"as a mutable dimension by another variable ('{length_belongs_to}')."
-                            " Remember to update that variable with the correct shape to avoid shape issues.",
-                            ShapeWarning,
-                            stacklevel=2,
-                        )
+                        owner = length_belongs_to.name
+                        owner_dims = self.named_vars_to_dims.get(owner) or ()
+                        owner_shape = np.shape(updating[owner]) if owner in updating else ()
+                        if (
+                            dname not in owner_dims
+                            or len(owner_shape) != len(owner_dims)
+                            or owner_shape[owner_dims.index(dname)] != new_length
+                        ):
+                            warnings.warn(
+                                f"You are resizing a variable with dimension '{dname}' which was initialized "
+                                f"as a mutable dimension by another variable ('{length_belongs_to}')."
+                                " Remember to update that variable with the correct shape to avoid shape issues.",
+                                ShapeWarning,
+                                stacklevel=3,
+                            )
                     else:
                         # The dimension is immutable.
                         raise ShapeError(
@@ -2474,8 +2502,9 @@ def set_data(new_data, model=None, *, coords=None):
     """
     model = modelcontext(model)
 
+    updating = {model[name].name: value for name, value in new_data.items()}
     for variable_name, new_value in new_data.items():
-        model.set_data(variable_name, new_value, coords=coords)
+        model._set_data(variable_name, new_value, coords, updating)
 
 
 def compile_fn(

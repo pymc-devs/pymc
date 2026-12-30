@@ -1059,11 +1059,38 @@ class TestSetUpdateCoords:
                 pmodel.set_data("m2", [4, 5, 6])
                 pmodel.set_data("m1", [1, 2, 3])
 
-            # Resizing the defining variable first is silent
+            with pytest.warns(ShapeWarning, match="variable 'm2'"):
+                pmodel.set_data("m1", [1, 2])
             with warnings.catch_warnings():
                 warnings.simplefilter("error")
-                pmodel.set_data("m1", [1, 2])
                 pmodel.set_data("m2", [3, 4])
+
+    def test_resize_shared_data_together(self):
+        with pm.Model():
+            pm.Data("a", [1, 2], dims="row")
+            pm.Data("b", [[1, 2]], dims=("column", "row"))
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                pm.set_data({"a": [1, 2, 3], "b": [[1, 2, 3]]})
+                pm.set_data({"b": [[1, 2]], "a": [1, 2]})
+
+            with pytest.warns(ShapeWarning, match="variable 'b'"):
+                pm.set_data({"b": [[1, 2]], "a": [1, 2, 3]})
+            with pytest.warns(ShapeWarning, match="another variable"):
+                pm.set_data({"a": [1, 2, 3], "b": [[1, 2]]})
+            with pytest.raises(ValueError, match="must have 2 dimensions"):
+                pm.set_data({"a": [1, 2], "b": [1, 2]})
+
+    def test_resize_shared_data_in_named_model(self):
+        with pm.Model(name="m") as model:
+            pm.Data("x", [1, 2], dims="row")
+            pm.Data("y", [3, 4], dims="row")
+            with pytest.warns(ShapeWarning, match="variable 'm::y'"):
+                model.set_data("x", [1, 2, 3])
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                pm.set_data({"m::x": [1], "y": [2]})
+                pm.set_data({"m::y": [1, 2], "x": [3, 4]})
 
     def test_set_data_constant_shape_error(self):
         # TODO: Why allow such a complex scenario?
