@@ -128,7 +128,6 @@ def test_remote_pipe_closed():
             pm.sample(step=step, mp_ctx="spawn", tune=2, draws=2, cores=2, chains=2)
 
 
-@pytest.mark.skip(reason="Unclear")
 @pytest.mark.parametrize("mp_start_method", ["spawn", "fork"])
 def test_abort(mp_start_method):
     with pm.Model() as model:
@@ -139,9 +138,9 @@ def test_abort(mp_start_method):
 
     step = CompoundStep([step1, step2])
 
-    # on Windows we cannot fork
-    if platform.system() == "Windows" and mp_start_method == "fork":
-        return
+    # e.g. fork is not available on Windows
+    if mp_start_method not in multiprocessing.get_all_start_methods():
+        pytest.skip(f"{mp_start_method} start method not available on this platform")
     if mp_start_method == "spawn":
         step_method_pickled = cloudpickle.dumps(step, protocol=-1)
     else:
@@ -154,20 +153,41 @@ def test_abort(mp_start_method):
             10,
             step,
             chain=3,
-            seed=1,
+            rng=np.random.default_rng(1),
             mp_ctx=ctx,
             start={"a": floatX(np.array([1.0])), "b_log__": floatX(np.array(2.0))},
             step_method_pickled=step_method_pickled,
+            blas_cores=None,
         )
-        proc.start()
-        while True:
-            proc.write_next()
-            out = ps.ProcessAdapter.recv_draw([proc])
-            if out[1]:
-                break
-        if abort:
-            proc.abort()
-        proc.join()
+        try:
+            proc.start()
+            draws_received = 0
+            while True:
+                proc.write_next()
+                _, is_last, draw_idx, *_ = ps.ProcessAdapter.recv_draw([proc])
+                draws_received += 1
+                if abort:
+                    # Abort mid-sampling: after the last draw the worker has
+                    # already exited, so aborting then races its pipe closing.
+                    assert not is_last
+                    assert draw_idx == 0
+                    break
+                if is_last:
+                    break
+            if abort:
+                assert draws_received == 1
+                assert proc._process.is_alive()
+                proc.abort()
+            else:
+                # 10 tuning + 10 draws
+                assert draws_received == 20
+            proc.join(timeout=60)
+            assert not proc._process.is_alive()
+            assert proc._process.exitcode == 0
+        finally:
+            if proc._process.is_alive():
+                proc.terminate()
+                proc.join(timeout=60)
 
 
 @pytest.mark.parametrize("mp_start_method", ["spawn", "fork"])
