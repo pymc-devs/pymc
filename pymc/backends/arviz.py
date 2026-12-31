@@ -152,16 +152,24 @@ def find_observations(model: BaseModel) -> dict[str, Var]:
 
 
 def find_constants(model: BaseModel) -> dict[str, Var]:
-    """If there are constants available, return them as a dictionary."""
+    """Return the values of the ``pm.Data`` stored in ``constant_data``.
+
+    Data used directly as an observed value is left out when no random variable,
+    ``Deterministic`` or ``Potential`` reads it, because ``observed_data`` already holds it.
+
+    See Also
+    --------
+    find_predictions_constants : The subset stored in ``predictions_constant_data``.
+    """
     model_vars = model.basic_RVs + model.deterministics + model.potentials
+    generative_inputs = set(ancestors(model_vars))
     value_vars = set(model.rvs_to_values.values())
 
     constant_data = {}
     for var in model.data_vars:
-        if var in value_vars:
-            # An observed value variable could also be part of the generative graph
-            if var not in ancestors(model_vars):
-                continue
+        # observed_data already holds an observed value that no model variable reads
+        if var in value_vars and var not in generative_inputs:
+            continue
 
         if isinstance(var, SharedVariable):
             var_value = var.get_value()
@@ -170,6 +178,26 @@ def find_constants(model: BaseModel) -> dict[str, Var]:
         constant_data[var.name] = var_value
 
     return constant_data
+
+
+def find_predictions_constants(model: BaseModel) -> dict[str, Var]:
+    """Return the subset of ``find_constants`` stored in ``predictions_constant_data``.
+
+    Data is kept only when a random variable or ``Deterministic`` reads it, so data that
+    feeds only observed value variables is left out. Potentials do not count, because
+    forward sampling ignores them. Observed data stays when its random variable takes
+    its size from it.
+
+    See Also
+    --------
+    find_constants : The values stored in ``constant_data``.
+    """
+    generative_inputs = set(ancestors(model.basic_RVs + model.deterministics))
+    return {
+        name: value
+        for name, value in find_constants(model).items()
+        if model[name] in generative_inputs
+    }
 
 
 def patch_nutpie_idata(
@@ -538,7 +566,10 @@ class DataTreeConverter:
     @requires("model")
     def constant_data_to_xarray(self):
         """Convert constant data to xarray."""
-        constant_data = find_constants(self.model)
+        if self.predictions:
+            constant_data = find_predictions_constants(self.model)
+        else:
+            constant_data = find_constants(self.model)
         if not constant_data:
             return None
 

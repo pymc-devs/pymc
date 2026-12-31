@@ -55,10 +55,10 @@ def test_external_nuts_sampler(nuts_sampler):
 
     with Model():
         x = Normal("x", 100, 5)
-        y = Data("y", [1, 2, 3, 4])
+        y = Data("y", floatX([1, 2, 3, 4]))
         Data("z", [100, 190, 310, 405])
 
-        Normal("L", mu=x, sigma=0.1, observed=y)
+        Normal("L", mu=x, sigma=0.1, observed=y, shape=4)
 
         kwargs = {
             "nuts_sampler": nuts_sampler,
@@ -77,7 +77,7 @@ def test_external_nuts_sampler(nuts_sampler):
         reference_kwargs["nuts_sampler"] = "pymc"
         idata_reference = sample(**reference_kwargs)
 
-    assert "y" in idata1.constant_data
+    assert "y" not in idata1.constant_data
     assert "z" in idata1.constant_data
     assert "L" in idata1.observed_data
     assert idata1.posterior.chain.size == 2
