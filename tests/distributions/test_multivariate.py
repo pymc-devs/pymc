@@ -433,6 +433,28 @@ class TestMatchesScipy:
             decimal=select_by_precision(float64=5, float32=3),
         )
 
+    def test_kroneckernormal_batched_observations(self):
+        rng = np.random.default_rng(3305)
+        mu = floatX(rng.normal(size=6))
+        covs = [floatX(np.diag(np.arange(1, n + 1)) + 0.2) for n in (2, 3)]
+        sigma = 0.25
+        with pm.Model() as model:
+            data = pm.Data("data", floatX(np.zeros((2, 3, 6))))
+            pm.KroneckerNormal("y", mu=mu, covs=covs, sigma=sigma, observed=data)
+
+        logp = model.compile_logp(sum=False)
+        reference = st.multivariate_normal(mean=mu, cov=np.kron(*covs) + sigma**2 * np.eye(6))
+        for batch_shape in [(2, 3), (1, 3), (2, 0)]:
+            values = floatX(rng.normal(size=(*batch_shape, 6)))
+            model.set_data("data", values)
+            (actual,) = logp({})
+            assert actual.shape == batch_shape
+            np.testing.assert_allclose(
+                actual,
+                reference.logpdf(values).reshape(batch_shape),
+                rtol=select_by_precision(float64=1e-10, float32=1e-5),
+            )
+
     @pytest.mark.parametrize("n", [2, 3])
     @pytest.mark.parametrize("m", [3])
     @pytest.mark.parametrize("sigma", [0, 1])
