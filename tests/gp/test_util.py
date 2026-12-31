@@ -44,6 +44,24 @@ class TestPlotGP:
         plt.close()
         pass
 
+    @pytest.mark.parametrize("width_key", ["lw", "linewidth"])
+    def test_plot_gp_dist_style_overrides(self, width_key):
+        import matplotlib.pyplot as plt
+
+        fig, ax = plt.subplots()
+        try:
+            pm.gp.util.plot_gp_dist(
+                ax,
+                samples=np.array([[0, 1], [1, 0]]),
+                x=np.arange(2),
+                samples_kwargs={width_key: 2},
+                fill_kwargs={"color": "blue"},
+            )
+            assert all(line.get_linewidth() == 2 for line in ax.lines)
+            npt.assert_allclose(ax.collections[0].get_facecolor()[0], [0, 0, 1, 0.8])
+        finally:
+            plt.close(fig)
+
     def test_plot_gp_dist_warn_nan(self):
         """Test that the plotting helper works with the stated input shapes."""
         import matplotlib.pyplot as plt
