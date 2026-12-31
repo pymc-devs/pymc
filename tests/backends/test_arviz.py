@@ -30,6 +30,7 @@ from pymc.backends.arviz import (
     apply_function_over_dataset,
     dataset_to_point_list,
     find_constants,
+    find_predictions_constants,
     predictions_to_inference_data,
     to_inference_data,
 )
@@ -484,7 +485,7 @@ class TestDataPyMC:
 
     @pytest.mark.parametrize("constant_in_generative_graph", [True, False])
     def test_observed_data_also_constant(self, constant_in_generative_graph):
-        """Test that wen the same variable is used as constant data and observed data, it shows up in both groups."""
+        """Test that when the same variable is used as constant data and observed data, it shows up in both groups."""
         with pm.Model(coords={"trial": [0, 1, 2]}) as model:
             x = pm.Data("x", [1.0, 2.0, 3.0], dims=["trial"])
             sigma = pm.HalfNormal("sigma", 1)
@@ -511,6 +512,33 @@ class TestDataPyMC:
             x = pm.Data("x", [1.0, 2.0, 3.0])
             pm.Normal("y", pm.Normal("mu"), observed=x - x.mean())
         assert list(find_constants(model)) == ["x"]
+
+    @pytest.mark.parametrize("observed_in_generative_graph", [True, False])
+    def test_predictions_constants_follow_the_generative_graph(self, observed_in_generative_graph):
+        with pm.Model(coords={"trial": range(3)}) as model:
+            x = pm.Data("x", [1.0, 2.0, 3.0], dims="trial")
+            y = pm.Data("y", [1.0, 2.0, 3.0], dims="trial")
+            mu = pm.Normal("beta") * x
+            if observed_in_generative_graph:
+                mu = mu + y.sum()
+            pm.Normal("obs", mu, observed=y - y.mean(), dims="trial")
+        expected = ["x", "y"] if observed_in_generative_graph else ["x"]
+        assert list(find_predictions_constants(model)) == expected
+
+    @pytest.mark.parametrize("reader", ["rv", "deterministic", "potential"])
+    def test_observed_data_read_elsewhere(self, reader):
+        with pm.Model(coords={"trial": range(3)}) as model:
+            x = pm.Data("x", [1.0, 2.0, 3.0], dims="trial")
+            if reader == "rv":
+                pm.Normal("z", x.sum())
+            elif reader == "deterministic":
+                pm.Deterministic("total", x.sum())
+            else:
+                pm.Potential("penalty", -(x**2).sum())
+            pm.Normal("obs", pm.Normal("mu"), observed=x, dims="trial")
+        assert list(find_constants(model)) == ["x"]
+        expected = [] if reader == "potential" else ["x"]
+        assert list(find_predictions_constants(model)) == expected
 
     def test_predictions_constant_data(self):
         with pm.Model():
