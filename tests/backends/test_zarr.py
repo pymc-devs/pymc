@@ -696,3 +696,21 @@ def test_sampling_consistency(
             random_seed=random_seed,
         )
     xr.testing.assert_equal(parallel_idata.posterior, sequential_idata.posterior)
+
+
+def test_sample_warns_about_divergences(caplog):
+    with pm.Model():
+        pm.Normal("x")
+        # A huge fixed step size makes every transition diverge
+        step = NUTS(step_scale=100.0, adapt_step_size=False)
+        with caplog.at_level("ERROR", logger="pymc"):
+            pm.sample(
+                tune=0,
+                draws=20,
+                chains=1,
+                step=step,
+                trace=ZarrTrace(),
+                progressbar=False,
+                random_seed=1,
+            )
+    assert "divergences after tuning" in caplog.text
