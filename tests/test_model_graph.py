@@ -730,3 +730,41 @@ def test_plates_of_frozen_model() -> None:
             variables=[NodeInfo(var=frozen_model["x"], node_type=NodeType.FREE_RV)],
         ),
     ]
+
+
+def test_model_graph_distribution_labels() -> None:
+    import pymc.dims as pmd
+
+    with pm.Model() as model:
+        hn = pm.HalfNormal("hn")
+        ig = pm.InverseGamma("ig", 1, 1)
+        pm.StudentT("st", nu=ig, sigma=hn)
+        pm.MvNormal("mv", mu=[0, 0], cov=[[1, 0], [0, 1]])
+        pm.LogNormal("ln")
+        pm.DiscreteUniform("du", 0, 5)
+        pm.Truncated("tr", pm.Normal.dist(0, 1), lower=0)
+        pmd.StudentT("dst", nu=2)
+
+    expected_labels = {
+        "hn": "HalfNormal",
+        "ig": "InverseGamma",
+        "st": "StudentT",
+        "mv": "MultivariateNormal",
+        "ln": "LogNormal",
+        "du": "DiscreteUniform",
+        "tr": "TruncatedNormal",
+        "dst": "StudentT",
+    }
+
+    mermaid = model_to_mermaid(model)
+    for var_name, dist_label in expected_labels.items():
+        assert f"{var_name}([{var_name} ~ {dist_label}])" in mermaid
+
+    gv = model_to_graphviz(model)
+    gv_source = gv.source
+    for var_name, dist_label in expected_labels.items():
+        assert f"{var_name}\n~\n{dist_label}" in gv_source
+
+    nx_graph = model_to_networkx(model)
+    for var_name, dist_label in expected_labels.items():
+        assert f"{var_name}\n~\n{dist_label}" in nx_graph.nodes[var_name]["label"]

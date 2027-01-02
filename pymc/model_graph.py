@@ -123,12 +123,13 @@ def random_variable_symbol(var: Variable) -> str:
     """Get the symbol of the random variable."""
     op = var.owner.op
 
-    if name := getattr(op, "name", None):
-        symbol = name[0].upper() + name[1:]
-    else:
-        symbol = op.__class__.__name__.removesuffix("RV")
+    if (print_name := getattr(op, "_print_name", None)) is not None:
+        return print_name[0]
 
-    return symbol
+    if name := getattr(op, "name", None):
+        return name[0].upper() + name[1:]
+
+    return op.__class__.__name__.removesuffix("RV")
 
 
 def default_free_rv(var: Variable) -> GraphvizNodeKwargs:
