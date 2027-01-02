@@ -115,15 +115,22 @@ def str_for_dist(
 
 
 def str_for_data_var(
-    var: Constant | SharedVariable, formatting: str = "plain", include_params: bool = True
+    var: Variable,
+    formatting: str = "plain",
+    include_params: bool = True,
+    named_vars: set[Variable] | None = None,
 ) -> str:
     """Make a human-readable string representation of a Data variable in a model."""
+    if named_vars is None:
+        named_vars = set()
+
     print_name = var.name if var.name is not None else "<unnamed>"
 
-    if include_params:
+    value_str = None
+    if include_params and isinstance(var, Constant | SharedVariable):
         value_str = _str_for_constant(var, formatting)
-    else:
-        value_str = None
+    elif include_params and var.owner is not None:
+        value_str = _str_for_expression(var, formatting=formatting, named_vars=named_vars)
 
     if "latex" in formatting:
         latex_name = r"\text{" + _latex_escape(print_name.strip("$")) + "}"
@@ -162,7 +169,12 @@ def str_for_model(model: Model, formatting: str = "plain", include_params: bool 
         include_params=include_params,
         named_vars=named_vars,
     )
-    sfdv = partial(str_for_data_var, formatting=formatting, include_params=include_params)
+    sfdv = partial(
+        str_for_data_var,
+        formatting=formatting,
+        include_params=include_params,
+        named_vars=named_vars,
+    )
 
     data_reprs = [sfdv(dv) for dv in model.data_vars]
     free_rv_reprs = [sfd(dist) for dist in model.free_RVs]
